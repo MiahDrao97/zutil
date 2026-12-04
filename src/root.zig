@@ -232,6 +232,8 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
         const log = std.log.scoped(.RegionAllocator);
 
         pub fn init(self: *RegionAllocatorSelf, gpa: Allocator, opts: Opts) Allocator.Error!void {
+            std.debug.assert(opts.region_size % alignment.toByteUnits() == 0);
+
             const bytes: []align(alignment.toByteUnits()) u8 = try gpa.alignedAlloc(u8, alignment, opts.totalSize());
             errdefer gpa.free(bytes);
 
@@ -260,25 +262,39 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
             gpa.free(self.regions[0..self.opts.region_count]);
         }
 
+        /// Claim a region to store values in the `ObjectPool`.
         pub fn claimRegion(self: *RegionAllocatorSelf) ?*Region {
             while (!self.lock.tryLock()) {}
             defer self.lock.unlock();
-
-            const node: ?*SinglyLinkedList.Node = self.free_list.popFirst();
-            return if (node) |n| found: {
-                const region: *Region = @fieldParentPtr("node", n);
-                // dissociate this from the chain since it's on its own to start
-                region.node.next = null;
-                break :found region;
-            } else null;
+            return self.claimRegionLocked();
         }
 
-        fn extendRegion(self: *RegionAllocatorSelf, region: *Region) ?*Region {
-            std.debug.assert(region.node.next == null);
-            return if (self.claimRegion()) |new| extended: {
-                region.node.next = &new.node;
-                break :extended new;
-            } else null;
+        fn claimRegionLocked(self: *RegionAllocatorSelf) ?*Region {
+            std.debug.assert(self.lock == .locked);
+
+            if (self.free_list.popFirst()) |free| {
+                free.next = null; // dissociate this from other free regions
+                return @fieldParentPtr("node", free);
+            }
+            return null;
+        }
+
+        fn extendRegion(self: *RegionAllocatorSelf, region: *Region, safety: Safety) bool {
+            while (!self.lock.tryLock()) {}
+            defer self.lock.unlock();
+
+            // another thread may have extended this region while we waited
+            if (region.nextRegion(safety)) |_| return true;
+
+            std.debug.assert(region.node.next == null); // this should be assured by the region
+            if (self.claimRegionLocked()) |new| {
+                @atomicStore(?*SinglyLinkedList.Node, &region.node.next, &new.node, switch (safety) {
+                    .single_threaded => .unordered,
+                    .thread_safe => .release
+                });
+                return true;
+            }
+            return false;
         }
 
         pub const Opts = struct {
@@ -290,7 +306,7 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
             }
         };
 
-        const Safety = enum {
+        pub const Safety = enum {
             single_threaded,
             thread_safe,
         };
@@ -308,22 +324,32 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                 .free = free,
             };
 
-            pub fn allocator(self: *Region) Allocator {
+            const thread_safe_vtable: Allocator.VTable = .{
+                .alloc = threadSafeAlloc,
+                .resize = threadSafeResize,
+                .remap = threadSafeRemap,
+                .free = threadSafeFree,
+            };
+
+            pub fn allocator(self: *Region, mode: Safety) Allocator {
                 return .{
                     .ptr = self,
-                    .vtable = &vtable,
+                    .vtable = switch (mode) {
+                        .single_threaded => &vtable,
+                        .thread_safe => &thread_safe_vtable,
+                    },
                 };
             }
 
-            fn extend(self: *Region) ?*Region {
-                return self.owner.extendRegion(self);
+            fn extend(self: *Region, safety: Safety) ?*Region {
+                return if (self.owner.extendRegion(self, safety)) self.nextRegion(safety) else null;
             }
 
-            fn nextRegion(self: *Region, comptime safety: Safety) ?*Region {
-                return switch (safety) {
-                    .single_threaded => if (self.node.next) |n| @fieldParentPtr("node", n) else null,
-                    .thread_safe => if (@atomicLoad(?*SinglyLinkedList.Node, &self.node.next, .acquire)) |n| @fieldParentPtr("node", n) else null,
-                };
+            fn nextRegion(self: *Region, safety: Safety) ?*Region {
+                return if (@atomicLoad(?*SinglyLinkedList.Node, &self.node.next, switch (safety) {
+                    .single_threaded => .unordered,
+                    .thread_safe => .acquire,
+                })) |n| @fieldParentPtr("node", n) else null;
             }
 
             fn finalLink(self: *Region) *Region {
@@ -338,9 +364,9 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                 return self.owner.bytes[self.start..][0..self.owner.opts.region_size];
             }
 
-            fn fba(self: *const Region, concurrency: enum { thread_safe, single_threaded }) FixedBufferAllocator {
+            fn fba(self: *const Region, safety: Safety) FixedBufferAllocator {
                 var f: FixedBufferAllocator = .init(self.memSlice());
-                f.end_index = switch (concurrency) {
+                f.end_index = switch (safety) {
                     .thread_safe => @atomicLoad(u16, &self.idx, .acquire),
                     .single_threaded => self.idx,
                 };
@@ -366,7 +392,9 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                 var offset: u16 = @intCast(_alignment.forward(resolved.idx));
                 var remaining_space: u16 = resolved.owner.opts.region_size - offset;
                 while (remaining_space < len) {
-                    resolved = resolved.nextRegion(.single_threaded) orelse resolved.extend() orelse return null;
+                    resolved = resolved.nextRegion(.single_threaded) orelse
+                        resolved.extend(.single_threaded) orelse
+                        return null;
                     offset = @intCast(_alignment.forward(resolved.idx));
                     remaining_space = resolved.owner.opts.region_size - offset;
                 }
@@ -398,7 +426,7 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                     f.allocator().rawAlloc(memory.len, _alignment, ret_addr)
                 else if (f.allocator().rawRemap(memory, _alignment, new_len, ret_addr)) |new_memory|
                     new_memory
-                else if (self.extend()) |extended| ext: {
+                else if (self.extend(.single_threaded)) |extended| ext: {
                     f = extended.fba(.single_threaded);
                     break :ext f.allocator().rawAlloc(memory.len, _alignment, ret_addr);
                 } else null;
@@ -436,7 +464,7 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                             offset = current.alignOffset(idx, alignment);
                         } else {
                             // ope, we gotta extend our region, which links another region onto this one
-                            try self.pool.?.extendRegion(current);
+                            try self.owner.extendRegion(current, .thread_safe);
                             current = current.nextRegion().?;
                             idx = current.index.load(.acquire);
                             offset = current.alignOffset(idx, alignment);
@@ -470,7 +498,7 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                     f.threadSafeAllocator().rawAlloc(memory.len, _alignment, ret_addr)
                 else if (f.threadSafeAllocator().rawRemap(memory, _alignment, new_len, ret_addr)) |new_memory|
                     new_memory
-                else if (self.extend()) |extended| ext: {
+                else if (self.extend(.thread_safe)) |extended| ext: {
                     f = extended.fba(.thread_safe);
                     break :ext f.threadSafeAllocator().rawAlloc(memory.len, _alignment, ret_addr);
                 } else null;
