@@ -379,11 +379,12 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                 }
             }
 
-            fn isLastAllocation(self: *Region, buf: []u8, safety: Safety) bool {
-                return buf.ptr + buf.len == self.ptr + @atomicLoad(u16, &self.idx, switch (safety) {
+            fn isLastAllocation(self: *Region, buf: []u8, safety: Safety, out_old_idx: *u16) bool {
+                out_old_idx.* = @atomicLoad(u16, &self.idx, switch (safety) {
                     .single_threaded => .unordered,
                     .thread_safe => .monotonic,
                 });
+                return buf.ptr + buf.len == self.ptr + out_old_idx.*;
             }
 
             fn ownsSlice(self: *Region, slice: []u8) bool {
@@ -423,7 +424,8 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                     resolved = resolved.nextRegion() orelse
                         std.debug.panic("Attempted to resize memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
                 }
-                if (!resolved.isLastAllocation(memory, .single_threaded)) {
+                var __: u16 = undefined;
+                if (!resolved.isLastAllocation(memory, .single_threaded, &__)) {
                     return new_len <= memory.len;
                 }
 
@@ -457,7 +459,8 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                     resolved = resolved.nextRegion() orelse
                         std.debug.panic("Attempted to free memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
                 }
-                if (resolved.isLastAllocation(memory, .single_threaded)) {
+                var __: u16 = undefined;
+                if (resolved.isLastAllocation(memory, .single_threaded, &__)) {
                     resolved.idx -= memory.len;
                 }
             }
@@ -506,14 +509,14 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                     resolved = resolved.nextRegion() orelse
                         std.debug.panic("Attempted to resize memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
                 }
-                // OPTIMIZE : maybe we can also have old_idx as an out-param?
-                if (!resolved.isLastAllocation(memory, .thread_safe)) {
+
+                var old_idx: u16 = undefined;
+                if (!resolved.isLastAllocation(memory, .thread_safe, &old_idx)) {
                     return new_len <= memory.len;
                 }
 
                 if (new_len <= memory.len) {
                     const sub: usize = memory.len - new_len;
-                    const old_idx: u16 = @atomicLoad(u16, &resolved.idx, .monotonic);
                     const new_idx: u16 = @intCast(old_idx - sub);
                     _ = @cmpxchgStrong(u16, &resolved.idx, old_idx, new_idx, .release, .monotonic);
                     // shrinking should always succeed
@@ -521,7 +524,6 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                 }
 
                 const add: usize = new_len - memory.len;
-                const old_idx: u16 = @atomicLoad(u16, &resolved.idx, .monotonic);
                 const new_idx: u16 = @intCast(add + old_idx);
                 if (new_idx < resolved.len) {
                     return @cmpxchgStrong(u16, &resolved.idx, old_idx, new_idx, .release, .monotonic) == null;
@@ -543,12 +545,12 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                     resolved = resolved.nextRegion() orelse
                         std.debug.panic("Attempted to free memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
                 }
-                // OPTIMIZE : maybe we can also have old_idx as an out-param?
-                if (!resolved.isLastAllocation(memory, .thread_safe)) {
+
+                var old_idx: u16 = undefined;
+                if (!resolved.isLastAllocation(memory, .thread_safe, &old_idx)) {
                     // cannot "free" anything that's not the latest allocation
                     return;
                 }
-                const old_idx: u16 = @atomicLoad(u16, &self.idx, .monotonic);
                 const new_idx: u16 = old_idx - @as(u16, @intCast(memory.len));
                 _ = @cmpxchgStrong(u16, &self.idx, old_idx, new_idx, .release, .monotonic);
             }
