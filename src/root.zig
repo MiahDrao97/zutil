@@ -241,9 +241,10 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
             errdefer comptime unreachable;
 
             for (regions, 0..) |*r, i| r.* = .{
-                .start = i * opts.region_size,
                 .node = .{ .next = if (i + 1 < regions.len) &regions[i + 1].node else null },
                 .owner = self,
+                .ptr = @alignCast(bytes.ptr + (i * opts.region_size)),
+                .len = opts.region_size,
                 .idx = 0,
             };
 
@@ -311,10 +312,17 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
             thread_safe,
         };
 
+        /// Technically, this struct is what actually implements `Allocator`.
         pub const Region = struct {
-            start: u32,
+            /// Tethering point for region chaining
             node: SinglyLinkedList.Node,
+            /// A pointer to the mothership, if we need to extend this region
             owner: *RegionAllocatorSelf,
+            /// The pointer to our segment in the buffer
+            ptr: [*]align(alignment.toByteUnits()) u8,
+            /// How long the buffer is
+            len: u16,
+            /// How far in our buffer we've written
             idx: u16,
 
             const vtable: Allocator.VTable = .{
@@ -331,6 +339,8 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                 .free = threadSafeFree,
             };
 
+            /// Choose `.single_threaded` if anticipate a region chain belonging to a single thread.
+            /// Otherwise, `.thread_safe` can handle multiple threads sharing the same region chain.
             pub fn allocator(self: *Region, mode: Safety) Allocator {
                 return .{
                     .ptr = self,
@@ -352,25 +362,13 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                 })) |n| @fieldParentPtr("node", n) else null;
             }
 
-            fn finalLink(self: *Region) *Region {
-                var current: *Region = self;
-                while (self.nextRegion()) |next| current = next;
-                return current;
+            fn sliceContainsSlice(container: []u8, slice: []u8) bool {
+                return @intFromPtr(slice.ptr) >= @intFromPtr(container.ptr) and
+                    (@intFromPtr(slice.ptr) + slice.len) <= (@intFromPtr(container.ptr) + container.len);
             }
 
-            /// This is the whole slice of memory this region points to.
-            /// Does not apply the index, but rather returns the entirety of the region's slice.
-            fn memSlice(self: *const Region) []u8 {
-                return self.owner.bytes[self.start..][0..self.owner.opts.region_size];
-            }
-
-            fn fba(self: *const Region, safety: Safety) FixedBufferAllocator {
-                var f: FixedBufferAllocator = .init(self.memSlice());
-                f.end_index = switch (safety) {
-                    .thread_safe => @atomicLoad(u16, &self.idx, .acquire),
-                    .single_threaded => self.idx,
-                };
-                return f;
+            fn memSlice(self: *const Region) []align(alignment.toByteUnits()) u8 {
+                return self.ptr[0..self.len];
             }
 
             fn reset(self: *Region) void {
@@ -381,12 +379,23 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                 }
             }
 
+            fn isLastAllocation(self: *Region, buf: []u8, safety: Safety) bool {
+                return buf.ptr + buf.len == self.ptr + @atomicLoad(u16, &self.idx, switch (safety) {
+                    .single_threaded => .unordered,
+                    .thread_safe => .monotonic,
+                });
+            }
+
+            fn ownsSlice(self: *Region, slice: []u8) bool {
+                return sliceContainsSlice(self.memSlice(), slice);
+            }
+
             fn alloc(ptr: *anyopaque, len: usize, _alignment: Alignment, ret_addr: usize) ?[*]u8 {
                 _ = ret_addr;
                 // some sanity checks:
                 std.debug.assert(_alignment.toByteUnits() <= alignment.toByteUnits());
                 const self: *Region = @ptrCast(@alignCast(ptr));
-                std.debug.assert(len <= self.owner.opts.region_size);
+                std.debug.assert(len <= self.len);
                 // iterate through each region to find available space
                 var resolved: *Region = self;
                 var offset: u16 = @intCast(_alignment.forward(resolved.idx));
@@ -399,122 +408,149 @@ pub fn RegionAllocator(comptime alignment: Alignment) type {
                     remaining_space = resolved.owner.opts.region_size - offset;
                 }
                 resolved.idx = offset + len;
-                return resolved.memSlice().ptr + offset;
+                return resolved.ptr + offset;
             }
 
             fn resize(ptr: *anyopaque, memory: []u8, _alignment: Alignment, new_len: usize, ret_addr: usize) bool {
+                _ = _alignment;
+                _ = ret_addr;
+
                 const self: *Region = @ptrCast(@alignCast(ptr));
-                std.debug.assert(new_len <= self.owner.opts.region_size);
-                const resolved: *Region = self.finalLink();
-                var f: FixedBufferAllocator = resolved.fba(.single_threaded);
-                defer resolved.idx = @intCast(f.end_index);
-                return if (!f.ownsSlice(memory))
-                    false
-                else
-                    f.allocator().rawResize(memory, _alignment, new_len, ret_addr);
+                std.debug.assert(new_len <= self.len);
+
+                var resolved: *Region = self;
+                while (!resolved.ownsSlice(memory)) {
+                    resolved = resolved.nextRegion() orelse
+                        std.debug.panic("Attempted to resize memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
+                }
+                if (!resolved.isLastAllocation(memory, .single_threaded)) {
+                    return new_len <= memory.len;
+                }
+
+                if (new_len <= memory.len) {
+                    const sub: usize = memory.len - new_len;
+                    resolved.idx -= @intCast(sub);
+                    return true;
+                }
+
+                const add: usize = new_len - memory.len;
+                if (add + resolved.idx > resolved.owner.opts.region_size) {
+                    // we can't resize into another region because regions aren't guaranteed to be contiguous
+                    return false;
+                }
+
+                resolved.idx += @intCast(add);
+                return true;
             }
 
             fn remap(ptr: *anyopaque, memory: []u8, _alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-                std.debug.assert(new_len > 0);
-                const self: *Region = @ptrCast(@alignCast(ptr));
-                std.debug.assert(memory.len <= self.owner.opts.region_size);
-                const resolved: *Region = self.finalLink();
-                var f: FixedBufferAllocator = resolved.fba(.single_threaded);
-                defer resolved.idx = @intCast(f.end_index);
-                return if (!f.ownsSlice(memory))
-                    // we have to attempt an allocation here
-                    f.allocator().rawAlloc(memory.len, _alignment, ret_addr)
-                else if (f.allocator().rawRemap(memory, _alignment, new_len, ret_addr)) |new_memory|
-                    new_memory
-                else if (self.extend(.single_threaded)) |extended| ext: {
-                    f = extended.fba(.single_threaded);
-                    break :ext f.allocator().rawAlloc(memory.len, _alignment, ret_addr);
-                } else null;
+                return if (remap(ptr, memory, _alignment, new_len, ret_addr)) memory.ptr else null;
             }
 
             fn free(ptr: *anyopaque, memory: []u8, _alignment: Alignment, ret_addr: usize) void {
+                _ = _alignment;
+                _ = ret_addr;
+
                 const self: *Region = @ptrCast(@alignCast(ptr));
                 var resolved: *Region = self;
-                var slice: []u8 = resolved.memSlice();
-                var f: FixedBufferAllocator = resolved.fba(.thread_safe);
-                while (!f.ownsSlice(slice)) {
-                    resolved = resolved.nextRegion() orelse std.debug.panic("Attempted to free memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
-                    slice = resolved.memSlice();
-                    f = resolved.fba(.single_threaded);
+                while (!resolved.ownsSlice(memory)) {
+                    resolved = resolved.nextRegion() orelse
+                        std.debug.panic("Attempted to free memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
                 }
-                f.allocator().rawFree(memory, _alignment, ret_addr);
+                if (resolved.isLastAllocation(memory, .single_threaded)) {
+                    resolved.idx -= memory.len;
+                }
             }
 
             fn threadSafeAlloc(ptr: *anyopaque, len: usize, _alignment: Alignment, ret_addr: usize) ?[*]u8 {
                 _ = ret_addr;
                 std.debug.assert(_alignment.toByteUnits() <= alignment.toByteUnits());
                 const self: *Region = @ptrCast(@alignCast(ptr));
-                std.debug.assert(len <= self.owner.opts.region_size);
+                std.debug.assert(len <= self.len);
 
                 var current: *Region = self;
-                var idx: u16 = @atomicLoad(u16, &current.idx, .acquire);
+                var idx: u16 = @atomicLoad(u16, &current.idx, .monotonic);
                 var offset: usize = _alignment.forward(idx);
-                return while (true) {
-                    const new_idx: usize = offset + idx;
-                    while (new_idx > current.owner.opts.region_size) {
-                        if (current.nextRegion()) |n| {
-                            // move down the chain
-                            current = n;
-                            idx = current.index.load(.acquire);
-                            offset = current.alignOffset(idx, alignment);
-                        } else {
-                            // ope, we gotta extend our region, which links another region onto this one
-                            try self.owner.extendRegion(current, .thread_safe);
-                            current = current.nextRegion().?;
-                            idx = current.index.load(.acquire);
-                            offset = current.alignOffset(idx, alignment);
-                        }
+                var new_idx: usize = offset + idx;
+                while (true) {
+                    while (new_idx > current.len) : ({
+                        idx = @atomicLoad(u16, &current.idx, .monotonic);
+                        offset = _alignment.forward(idx);
+                        new_idx = offset + idx;
+                    }) {
+                        const next: *Region = current.nextRegion(.thread_safe) orelse
+                            current.extend(.thread_safe) orelse
+                            return null; // we're outta regions
+                        current = next;
                     }
-                    if (current.index.cmpxchgWeak(idx, new_idx, .release, .monotonic)) |actual| {
+                    if (@cmpxchgWeak(u16, &current.idx, idx, new_idx, .acquire, .monotonic)) |actual| {
                         // another thread beat us here
                         idx = actual;
-                    } else break .{ current, offset };
-                };
+                        offset = _alignment.forward(idx);
+                        new_idx = offset + idx;
+                        continue;
+                    }
+                    return current.ptr + new_idx;
+                }
             }
 
             fn threadSafeResize(ptr: *anyopaque, memory: []u8, _alignment: Alignment, new_len: usize, ret_addr: usize) bool {
-                std.debug.assert(new_len > 0);
+                _ = _alignment;
+                _ = ret_addr;
+
                 const self: *Region = @ptrCast(@alignCast(ptr));
-                std.debug.assert(memory.len <= self.owner.opts.region_size);
-                var f: FixedBufferAllocator = self.finalLink().fba(.thread_safe);
-                return if (!f.ownsSlice(memory))
-                    false
-                else
-                    f.threadSafeAllocator().rawResize(memory, _alignment, new_len, ret_addr);
+                std.debug.assert(new_len <= self.len);
+
+                var resolved: *Region = self;
+                while (!resolved.ownsSlice(memory)) {
+                    resolved = resolved.nextRegion() orelse
+                        std.debug.panic("Attempted to resize memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
+                }
+                // OPTIMIZE : maybe we can also have old_idx as an out-param?
+                if (!resolved.isLastAllocation(memory, .thread_safe)) {
+                    return new_len <= memory.len;
+                }
+
+                if (new_len <= memory.len) {
+                    const sub: usize = memory.len - new_len;
+                    const old_idx: u16 = @atomicLoad(u16, &resolved.idx, .monotonic);
+                    const new_idx: u16 = @intCast(old_idx - sub);
+                    _ = @cmpxchgStrong(u16, &resolved.idx, old_idx, new_idx, .release, .monotonic);
+                    // shrinking should always succeed
+                    return true;
+                }
+
+                const add: usize = new_len - memory.len;
+                const old_idx: u16 = @atomicLoad(u16, &resolved.idx, .monotonic);
+                const new_idx: u16 = @intCast(add + old_idx);
+                if (new_idx < resolved.len) {
+                    return @cmpxchgStrong(u16, &resolved.idx, old_idx, new_idx, .release, .monotonic) == null;
+                }
+                return false;
             }
 
             fn threadSafeRemap(ptr: *anyopaque, memory: []u8, _alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-                std.debug.assert(new_len > 0);
-                const self: *Region = @ptrCast(@alignCast(ptr));
-                std.debug.assert(memory.len <= self.owner.opts.region_size);
-                var f: FixedBufferAllocator = self.finalLink().fba(.thread_safe);
-                return if (!f.ownsSlice(memory))
-                    // we have to attempt an allocation here
-                    f.threadSafeAllocator().rawAlloc(memory.len, _alignment, ret_addr)
-                else if (f.threadSafeAllocator().rawRemap(memory, _alignment, new_len, ret_addr)) |new_memory|
-                    new_memory
-                else if (self.extend(.thread_safe)) |extended| ext: {
-                    f = extended.fba(.thread_safe);
-                    break :ext f.threadSafeAllocator().rawAlloc(memory.len, _alignment, ret_addr);
-                } else null;
+                return if (threadSafeResize(ptr, memory, _alignment, new_len, ret_addr)) memory.ptr else null;
             }
 
             fn threadSafeFree(ptr: *anyopaque, memory: []u8, _alignment: Alignment, ret_addr: usize) void {
+                _ = _alignment;
+                _ = ret_addr;
+
                 const self: *Region = @ptrCast(@alignCast(ptr));
                 var resolved: *Region = self;
-                var slice: []u8 = resolved.memSlice();
-                var f: FixedBufferAllocator = resolved.fba(.thread_safe);
-                while (!f.ownsSlice(slice)) {
-                    resolved = resolved.nextRegion() orelse std.debug.panic("Attempted to free memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
-                    slice = resolved.memSlice();
-                    f = resolved.fba(.single_threaded);
+                while (!resolved.ownsSlice(memory)) {
+                    resolved = resolved.nextRegion() orelse
+                        std.debug.panic("Attempted to free memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
                 }
-                f.allocator().rawFree(memory, _alignment, ret_addr);
+                // OPTIMIZE : maybe we can also have old_idx as an out-param?
+                if (!resolved.isLastAllocation(memory, .thread_safe)) {
+                    // cannot "free" anything that's not the latest allocation
+                    return;
+                }
+                const old_idx: u16 = @atomicLoad(u16, &self.idx, .monotonic);
+                const new_idx: u16 = old_idx - @as(u16, @intCast(memory.len));
+                _ = @cmpxchgStrong(u16, &self.idx, old_idx, new_idx, .release, .monotonic);
             }
         };
     };
