@@ -6,6 +6,7 @@
 //! All memory used is pre-allocated. No new memory will be created while a `RegionAllocator` is in use.
 
 /// The mother ship that owns the regions and undivided buffer.
+/// It's recommended to align the mothership to your max possible alignment among allocations you anticipate.
 pub fn MotherShip(comptime alignment: Alignment) type {
     return struct {
         /// All bytes that are divided into regions
@@ -20,8 +21,6 @@ pub fn MotherShip(comptime alignment: Alignment) type {
         opts: Opts,
 
         const MotherShipSelf = @This();
-
-        const log = std.log.scoped(.RegionAllocator);
 
         pub fn init(self: *MotherShipSelf, gpa: Allocator, opts: Opts) Allocator.Error!void {
             assert(opts.region_size > 0);
@@ -60,18 +59,17 @@ pub fn MotherShip(comptime alignment: Alignment) type {
         }
 
         /// Claim a region to store values in the `ObjectPool`.
+        /// This operation is always thread safe.
         pub fn claimRegion(self: *MotherShipSelf) ?*Region(alignment) {
             while (!self.lock.tryLock()) {}
             defer self.lock.unlock();
             return self.claimRegionLocked();
         }
 
-        /// Reclaims the entire chain into the free list
-        /// All memory created by that region chain is assumed to be invalid
-        pub fn reclaimRegion(self: *MotherShipSelf, region: *Region(alignment), safety: Safety) void {
-            while (!self.lock.tryLock()) {}
-            defer self.lock.unlock();
-
+        /// Reclaims the entire chain into the free list.
+        /// All memory created by that region chain is assumed to be invalid.
+        /// `safety` only configures the region safety if multiple threads share this region.
+        pub fn reclaimRegion(self: *MotherShipSelf, region: *Region(alignment), comptime safety: Safety) void {
             var current: ?*Region(alignment) = region;
             while (current) |r| {
                 @atomicStore(u32, &r.idx, 0, switch (safety) {
@@ -80,6 +78,9 @@ pub fn MotherShip(comptime alignment: Alignment) type {
                 });
                 current = r.nextRegion(safety);
             }
+
+            while (!self.lock.tryLock()) {}
+            defer self.lock.unlock();
 
             // insert this chain at the front
             self.free_list.prepend(&region.node);
@@ -95,22 +96,23 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             return null;
         }
 
-        fn extendRegion(self: *MotherShipSelf, region: *Region(alignment), safety: Safety) bool {
+        fn extendRegion(self: *MotherShipSelf, region: *Region(alignment), comptime safety: Safety) ?*Region(alignment) {
             while (!self.lock.tryLock()) {}
             defer self.lock.unlock();
 
             // another thread may have extended this region while we waited
-            if (region.nextRegion(safety)) |_| return true;
-
-            assert(region.node.next == null); // this should be assured by the region
-            if (self.claimRegionLocked()) |new| {
-                @atomicStore(?*SinglyLinkedList.Node, &region.node.next, &new.node, switch (safety) {
-                    .single_threaded => .unordered,
-                    .thread_safe => .release
-                });
-                return true;
+            if (region.nextRegion(safety)) |next| {
+                assert(next.node.next == null); // this should be the end of the chain
+                return next;
             }
-            return false;
+
+            assert(region.node.next == null); // we should always be at the end of the chain before extending
+            if (self.claimRegionLocked()) |new| {
+                assert(new.node.next == null); // new regions should always be isolated nodes
+                region.node.next = &new.node; // no need for atomicity
+                return new;
+            }
+            return null;
         }
     };
 }
@@ -132,6 +134,7 @@ pub fn Region(alignment: Alignment) type {
         len: u32,
         /// How far in our buffer we've written
         idx: u32,
+        // OPTIMIZE : use hint strategy to configure iteration behavior (if we wanna compact versus always move forward)
 
         const RegionSelf = @This();
 
@@ -151,7 +154,7 @@ pub fn Region(alignment: Alignment) type {
 
         /// Choose `.single_threaded` if you anticipate a region chain belonging to a single thread.
         /// Otherwise, `.thread_safe` can handle multiple threads sharing the same region chain.
-        pub fn allocator(self: *RegionSelf, mode: Safety) Allocator {
+        pub fn allocator(self: *RegionSelf, comptime mode: Safety) Allocator {
             return .{
                 .ptr = self,
                 .vtable = switch (mode) {
@@ -162,15 +165,15 @@ pub fn Region(alignment: Alignment) type {
         }
 
         /// Free this chain
-        pub fn freeChain(self: *RegionSelf, mode: Safety) void {
+        pub fn freeChain(self: *RegionSelf, comptime mode: Safety) void {
             self.mother_ship.reclaimRegion(self, mode);
         }
 
-        fn extend(self: *RegionSelf, safety: Safety) ?*RegionSelf {
-            return if (self.mother_ship.extendRegion(self, safety)) self.nextRegion(safety) else null;
+        fn extend(self: *RegionSelf, comptime safety: Safety) ?*RegionSelf {
+            return self.mother_ship.extendRegion(self, safety);
         }
 
-        fn nextRegion(self: *RegionSelf, safety: Safety) ?*RegionSelf {
+        fn nextRegion(self: *RegionSelf, comptime safety: Safety) ?*RegionSelf {
             return if (@atomicLoad(?*SinglyLinkedList.Node, &self.node.next, switch (safety) {
                 .single_threaded => .unordered,
                 .thread_safe => .acquire,
@@ -186,12 +189,15 @@ pub fn Region(alignment: Alignment) type {
             return self.ptr[0..self.len];
         }
 
-        fn isLastAllocation(self: *RegionSelf, buf: []u8, safety: Safety, out_current_idx: *u32) bool {
-            out_current_idx.* = @atomicLoad(u32, &self.idx, switch (safety) {
-                .single_threaded => .unordered,
-                .thread_safe => .monotonic,
-            });
-            return buf.ptr + buf.len == self.ptr + out_current_idx.*;
+        fn isLastAllocation(self: *RegionSelf, buf: []u8, safety: union(Safety) { single_threaded, thread_safe: *u32 }) bool {
+            const current_idx: u32 = switch (safety) {
+                .single_threaded => self.idx,
+                .thread_safe => |out_current_idx| atomic: {
+                    out_current_idx.* = @atomicLoad(u32, &self.idx, .monotonic);
+                    break :atomic out_current_idx.*;
+                },
+            };
+            return buf.ptr + buf.len == self.ptr + current_idx;
         }
 
         fn ownsSlice(self: *RegionSelf, slice: []u8) bool {
@@ -206,16 +212,16 @@ pub fn Region(alignment: Alignment) type {
             assert(len <= self.len);
             // iterate through each region to find available space
             var resolved: *RegionSelf = self;
-            var offset: u32 = @intCast(_alignment.forward(resolved.idx));
-            var remaining_space: u32 = resolved.mother_ship.opts.region_size - offset;
+            var offset: u32 = mem.alignForward(u32, resolved.idx, @intCast(_alignment.toByteUnits()));
+            var remaining_space: u32 = self.len -| offset;
             while (remaining_space < len) {
                 resolved = resolved.nextRegion(.single_threaded) orelse
                     resolved.extend(.single_threaded) orelse
                     return null;
-                offset = @intCast(_alignment.forward(resolved.idx));
+                offset = mem.alignForward(u32, resolved.idx, @intCast(_alignment.toByteUnits()));
                 remaining_space = resolved.mother_ship.opts.region_size - offset;
             }
-            resolved.idx = offset + len;
+            resolved.idx = offset + @as(u32, @intCast(len));
             return resolved.ptr + offset;
         }
 
@@ -228,11 +234,10 @@ pub fn Region(alignment: Alignment) type {
 
             var resolved: *RegionSelf = self;
             while (!resolved.ownsSlice(memory)) {
-                resolved = resolved.nextRegion() orelse
+                resolved = resolved.nextRegion(.single_threaded) orelse
                     panic("Attempted to resize memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
             }
-            var __: u32 = undefined;
-            if (!resolved.isLastAllocation(memory, .single_threaded, &__)) {
+            if (!resolved.isLastAllocation(memory, .single_threaded)) {
                 return new_len <= memory.len;
             }
 
@@ -253,7 +258,7 @@ pub fn Region(alignment: Alignment) type {
         }
 
         fn remap(ptr: *anyopaque, memory: []u8, _alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-            return if (remap(ptr, memory, _alignment, new_len, ret_addr)) memory.ptr else null;
+            return if (resize(ptr, memory, _alignment, new_len, ret_addr)) memory.ptr else null;
         }
 
         fn free(ptr: *anyopaque, memory: []u8, _alignment: Alignment, ret_addr: usize) void {
@@ -263,12 +268,11 @@ pub fn Region(alignment: Alignment) type {
             const self: *RegionSelf = @ptrCast(@alignCast(ptr));
             var resolved: *RegionSelf = self;
             while (!resolved.ownsSlice(memory)) {
-                resolved = resolved.nextRegion() orelse
+                resolved = resolved.nextRegion(.single_threaded) orelse
                     panic("Attempted to free memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
             }
-            var __: u32 = undefined;
-            if (resolved.isLastAllocation(memory, .single_threaded, &__)) {
-                resolved.idx -= memory.len;
+            if (resolved.isLastAllocation(memory, .single_threaded)) {
+                resolved.idx -= @intCast(memory.len);
             }
         }
 
@@ -280,12 +284,12 @@ pub fn Region(alignment: Alignment) type {
 
             var current: *RegionSelf = self;
             var idx: u32 = @atomicLoad(u32, &current.idx, .monotonic);
-            var offset: usize = _alignment.forward(idx);
-            var new_idx: usize = offset + idx;
+            var offset: u32 = mem.alignForward(u32, idx, @intCast(_alignment.toByteUnits()));
+            var new_idx: u32 = offset + idx;
             while (true) {
                 while (new_idx > current.len) : ({
                     idx = @atomicLoad(u32, &current.idx, .monotonic);
-                    offset = _alignment.forward(idx);
+                    offset = mem.alignForward(u32, idx, @intCast(_alignment.toByteUnits()));
                     new_idx = offset + idx;
                 }) {
                     const next: *RegionSelf = current.nextRegion(.thread_safe) orelse
@@ -296,7 +300,7 @@ pub fn Region(alignment: Alignment) type {
                 if (@cmpxchgWeak(u32, &current.idx, idx, new_idx, .acquire, .monotonic)) |actual| {
                     // another thread beat us here
                     idx = actual;
-                    offset = _alignment.forward(idx);
+                    offset = mem.alignForward(u32, idx, @intCast(_alignment.toByteUnits()));
                     new_idx = offset + idx;
                     continue;
                 }
@@ -313,12 +317,12 @@ pub fn Region(alignment: Alignment) type {
 
             var resolved: *RegionSelf = self;
             while (!resolved.ownsSlice(memory)) {
-                resolved = resolved.nextRegion() orelse
+                resolved = resolved.nextRegion(.thread_safe) orelse
                     panic("Attempted to resize memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
             }
 
             var current_idx: u32 = undefined;
-            if (!resolved.isLastAllocation(memory, .thread_safe, &current_idx)) {
+            if (!resolved.isLastAllocation(memory, .{ .thread_safe = &current_idx })) {
                 return new_len <= memory.len;
             }
 
@@ -349,12 +353,12 @@ pub fn Region(alignment: Alignment) type {
             const self: *RegionSelf = @ptrCast(@alignCast(ptr));
             var resolved: *RegionSelf = self;
             while (!resolved.ownsSlice(memory)) {
-                resolved = resolved.nextRegion() orelse
+                resolved = resolved.nextRegion(.thread_safe) orelse
                     panic("Attempted to free memory that was not owned by this region chain: {*}, len {d}", .{ memory.ptr, memory.len });
             }
 
             var current_idx: u32 = undefined;
-            if (!resolved.isLastAllocation(memory, .thread_safe, &current_idx)) {
+            if (!resolved.isLastAllocation(memory, .{ .thread_safe = &current_idx })) {
                 // cannot "free" anything that's not the latest allocation
                 return;
             }
@@ -382,6 +386,14 @@ pub const Safety = enum {
     thread_safe,
 };
 
+/// Used to configure chain strategy
+pub const HintStrategy = enum {
+    /// Always allocates in the last region, resulting in O(1) time but potentially more wasted space
+    last_region,
+    /// Will begin at the head and iterate through each region to see if we can fill the space with an allocation, resulting in O(n) operations
+    compact,
+};
+
 const landmine = @import("minefield.zig").set(enum { init_bytes, init_regions }, error{OutOfMemory});
 
 test "MotherShip init" {
@@ -398,6 +410,23 @@ test "MotherShip init" {
 
     try mother_ship.init(testing.allocator, opts);
     mother_ship.deinit(testing.allocator);
+}
+test "Region alloc" {
+    const opts: Opts = .{ .region_size = 256, .region_count = 4 };
+    var mother_ship: MotherShip(.@"8") = undefined;
+    try mother_ship.init(testing.allocator, opts);
+    defer mother_ship.deinit(testing.allocator);
+
+    {
+        const region: *Region(.@"8") = mother_ship.claimRegion() orelse return error.NoRegionsLeft;
+        defer region.freeChain(.single_threaded);
+        const gpa: Allocator = region.allocator(.single_threaded);
+
+        const buf: []u8 = try gpa.alloc(u8, opts.region_size);
+        try testing.expectEqual(opts.region_size, region.idx); // idx will "overcommit," meaning that if it's full, it should equal the region len
+        gpa.free(buf); // should succeed because it's the last allocation
+        try testing.expectEqual(0, region.idx);
+    }
 }
 
 const std = @import("std");
