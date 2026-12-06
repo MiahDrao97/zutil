@@ -69,13 +69,13 @@ pub fn MotherShip(comptime alignment: Alignment) type {
         /// Reclaims the entire chain into the free list.
         /// All memory created by that region chain is assumed to be invalid.
         /// `safety` only configures the region safety if multiple threads share this region.
-        pub fn reclaimRegion(self: *MotherShipSelf, region: *Region(alignment), comptime safety: Safety) void {
+        pub fn reclaimRegion(self: *MotherShipSelf, region: *Region(alignment), safety: Safety) void {
             var current: ?*Region(alignment) = region;
             while (current) |r| {
-                @atomicStore(u32, &r.idx, 0, switch (safety) {
-                    .single_threaded => .unordered,
-                    .thread_safe => .release,
-                });
+                switch (safety) {
+                    .single_threaded => r.idx = 0,
+                    .thread_safe => @atomicStore(u32, &r.idx, 0, .release),
+                }
                 current = r.nextRegion(safety);
             }
 
@@ -96,7 +96,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             return null;
         }
 
-        fn extendRegion(self: *MotherShipSelf, region: *Region(alignment), comptime safety: Safety) ?*Region(alignment) {
+        fn extendRegion(self: *MotherShipSelf, region: *Region(alignment), safety: Safety) ?*Region(alignment) {
             while (!self.lock.tryLock()) {}
             defer self.lock.unlock();
 
@@ -154,7 +154,7 @@ pub fn Region(alignment: Alignment) type {
 
         /// Choose `.single_threaded` if you anticipate a region chain belonging to a single thread.
         /// Otherwise, `.thread_safe` can handle multiple threads sharing the same region chain.
-        pub fn allocator(self: *RegionSelf, comptime mode: Safety) Allocator {
+        pub fn allocator(self: *RegionSelf, mode: Safety) Allocator {
             return .{
                 .ptr = self,
                 .vtable = switch (mode) {
@@ -165,28 +165,24 @@ pub fn Region(alignment: Alignment) type {
         }
 
         /// Free this chain
-        pub fn freeChain(self: *RegionSelf, comptime mode: Safety) void {
+        pub fn freeChain(self: *RegionSelf, mode: Safety) void {
             self.mother_ship.reclaimRegion(self, mode);
         }
 
-        fn extend(self: *RegionSelf, comptime safety: Safety) ?*RegionSelf {
+        fn extend(self: *RegionSelf, safety: Safety) ?*RegionSelf {
             return self.mother_ship.extendRegion(self, safety);
         }
 
-        fn nextRegion(self: *RegionSelf, comptime safety: Safety) ?*RegionSelf {
-            return if (@atomicLoad(?*SinglyLinkedList.Node, &self.node.next, switch (safety) {
-                .single_threaded => .unordered,
-                .thread_safe => .acquire,
-            })) |n| @fieldParentPtr("node", n) else null;
+        fn nextRegion(self: *RegionSelf, safety: Safety) ?*RegionSelf {
+            return if (switch (safety) {
+                .single_threaded => self.node.next,
+                .thread_safe => @atomicLoad(?*SinglyLinkedList.Node, &self.node.next, .acquire),
+            }) |n| @fieldParentPtr("node", n) else null;
         }
 
         fn sliceContainsSlice(container: []u8, slice: []u8) bool {
             return @intFromPtr(slice.ptr) >= @intFromPtr(container.ptr) and
                 (@intFromPtr(slice.ptr) + slice.len) <= (@intFromPtr(container.ptr) + container.len);
-        }
-
-        fn buffer(self: *const RegionSelf) []align(alignment.toByteUnits()) u8 {
-            return self.ptr[0..self.len];
         }
 
         fn isLastAllocation(self: *RegionSelf, buf: []u8, safety: union(Safety) { single_threaded, thread_safe: *u32 }) bool {
@@ -201,7 +197,7 @@ pub fn Region(alignment: Alignment) type {
         }
 
         fn ownsSlice(self: *RegionSelf, slice: []u8) bool {
-            return sliceContainsSlice(self.buffer(), slice);
+            return sliceContainsSlice(self.ptr[0..self.len], slice);
         }
 
         fn alloc(ptr: *anyopaque, len: usize, _alignment: Alignment, ret_addr: usize) ?[*]u8 {
