@@ -366,7 +366,7 @@ pub fn Aligned(comptime max_alignment: Alignment, comptime max_entries: ?usize) 
         }
 
         inline fn checkTypeCompatibility(comptime T: type) void {
-            if (comptime max_alignment.compare(.lt, .of(T))) {
+            if (comptime Alignment.of(T).compare(.gt, max_alignment)) {
                 @compileError(fmt.comptimePrint("Max alignment is {d}, but alignment of entry was {d} ({s}).", .{
                     max_alignment.toByteUnits(),
                     @alignOf(T),

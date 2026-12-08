@@ -41,6 +41,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
                 .ptr = @alignCast(bytes.ptr + (i * opts.region_size)),
                 .len = opts.region_size,
                 .idx = 0,
+                .strategy = .compact,
             };
 
             self.* = .{
@@ -74,6 +75,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             while (current) |r| {
                 switch (safety) {
                     .single_threaded => r.idx = 0,
+                    // hmm, there's no way to mark a region as inactive currently...
                     .thread_safe => @atomicStore(u32, &r.idx, 0, .release),
                 }
                 current = r.nextRegion(safety);
@@ -103,12 +105,14 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             // another thread may have extended this region while we waited
             if (region.nextRegion(safety)) |next| {
                 assert(next.node.next == null); // this should be the end of the chain
+                assert(next.idx == 0);
                 return next;
             }
 
             assert(region.node.next == null); // we should always be at the end of the chain before extending
             if (self.claimRegionLocked()) |new| {
                 assert(new.node.next == null); // new regions should always be isolated nodes
+                assert(new.idx == 0);
                 region.node.next = &new.node; // no need for atomicity
                 return new;
             }
@@ -134,6 +138,8 @@ pub fn Region(alignment: Alignment) type {
         len: u32,
         /// How far in our buffer we've written
         idx: u32,
+        /// How allocations proceed from the head of the chain
+        strategy: ChainStrategy,
         // OPTIMIZE : use hint strategy to configure iteration behavior (if we wanna compact versus always move forward)
 
         const RegionSelf = @This();
@@ -150,6 +156,11 @@ pub fn Region(alignment: Alignment) type {
             .resize = threadSafeResize,
             .remap = threadSafeRemap,
             .free = threadSafeFree,
+        };
+
+        const ChainStrategy = union(HintStrategy) {
+            last_region: *RegionSelf,
+            compact,
         };
 
         /// Choose `.single_threaded` if you anticipate a region chain belonging to a single thread.
@@ -206,16 +217,29 @@ pub fn Region(alignment: Alignment) type {
             assert(_alignment.toByteUnits() <= alignment.toByteUnits());
             const self: *RegionSelf = @ptrCast(@alignCast(ptr));
             assert(len <= self.len);
-            // iterate through each region to find available space
             var resolved: *RegionSelf = self;
             var offset: u32 = mem.alignForward(u32, resolved.idx, @intCast(_alignment.toByteUnits()));
-            var remaining_space: u32 = self.len -| offset;
-            while (remaining_space < len) {
-                resolved = resolved.nextRegion(.single_threaded) orelse
-                    resolved.extend(.single_threaded) orelse
-                    return null;
-                offset = mem.alignForward(u32, resolved.idx, @intCast(_alignment.toByteUnits()));
-                remaining_space = resolved.mother_ship.opts.region_size - offset;
+            var remaining_space: u32 = resolved.len -| offset;
+            switch (self.strategy) {
+                .compact => {
+                    // iterate through each region to find available space
+                    while (remaining_space < len) {
+                        resolved = resolved.nextRegion(.single_threaded) orelse
+                            resolved.extend(.single_threaded) orelse
+                            return null;
+                        offset = mem.alignForward(u32, resolved.idx, @intCast(_alignment.toByteUnits()));
+                        remaining_space = resolved.len -| offset;
+                    }
+                },
+                .last_region => |last| {
+                    resolved = last;
+                    offset = mem.alignForward(u32, resolved.idx, @intCast(_alignment.toByteUnits()));
+                    remaining_space = resolved.len -| offset;
+                    if (remaining_space < len) {
+                        resolved = resolved.extend(.single_threaded) orelse return null;
+                        offset = 0;
+                    }
+                }
             }
             resolved.idx = offset + @as(u32, @intCast(len));
             return resolved.ptr + offset;

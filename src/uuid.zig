@@ -174,12 +174,7 @@ pub const Uuid = extern struct {
         const ms: i48 = @truncate(timestamp.toMilliseconds());
         // These need to be represented as big endian
         const ms_bytes: *const [6]u8 = switch (@import("builtin").target.cpu.arch.endian()) {
-            .little => little_endian: {
-                var ms_big: [6]u8 = undefined;
-                const ms_little: *const [6]u8 = @ptrCast(&ms);
-                for (&ms_big, 1..) |*b, i| b.* = ms_little[6 - i];
-                break :little_endian &ms_big;
-            },
+            .little => @ptrCast(&@byteSwap(ms)),
             .big => @ptrCast(&ms),
         };
         @memcpy(uuid.bytes[0..6], ms_bytes);
