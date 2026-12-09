@@ -17,6 +17,8 @@ pub fn MotherShip(comptime alignment: Alignment) type {
         free_list: SinglyLinkedList,
         /// Lock when chaining regions together or pushing/popping to/from the free list
         lock: std.atomic.Mutex,
+        /// Determine the region shift so we can use bit-shifting to determine which region holds an arbitrary position in the mother ship's bytes
+        region_shift: std.math.Log2Int(u32),
         /// Holds configuration such as how many regions there are and how large each region is
         opts: Opts,
 
@@ -27,6 +29,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
         pub fn init(self: *MotherShipSelf, gpa: Allocator, opts: Opts) Allocator.Error!void {
             assert(opts.region_size > 0);
             assert(opts.region_count > 0);
+            assert(std.math.isPowerOfTwo(opts.region_size));
             assert(opts.region_size % alignment.toByteUnits() == 0);
 
             try landmine.stepOn(.init_bytes);
@@ -53,6 +56,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
                 .regions = regions.ptr,
                 .free_list = .{ .first = &regions[0].node },
                 .lock = .unlocked,
+                .region_shift = opts.regionShift(),
                 .opts = opts,
             };
         }
@@ -67,6 +71,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
         pub fn claimRegion(self: *MotherShipSelf, opts: RegionOpts(alignment)) ?*Region(alignment) {
             while (!self.lock.tryLock()) {}
             defer self.lock.unlock();
+            // TODO : apply memory packing configurations
             return self.claimRegionLocked(opts, .head);
         }
 
@@ -85,7 +90,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
                     // poison the region on safe builds
                     @memset(r.buffer(), 0xAA);
                 }
-                r.opts.chain_strategy = .compact;
+                r.opts.packing_strategy = .compact;
                 tail = r;
                 current = r.nextRegion();
             }
@@ -139,15 +144,10 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             const base: usize = @intFromPtr(self.bytes);
             const addr: usize = @intFromPtr(ptr);
             if (addr < base or addr - base >= self.opts.totalSize()) return null;
-            return if (std.math.isPowerOfTwo(self.opts.region_count))
-                &self.regions[(addr - base) >> self.opts.regionShift()]
-            else
-                &self.regions[@divFloor(addr - base, self.opts.region_count)];
+            return &self.regions[(addr - base) >> self.region_shift];
         }
     };
 }
-
-// OPTIMIZE : Create RegionChain struct so we can store metadata there instead of the region directly
 
 /// Technically, this struct is what actually implements `Allocator`.
 /// No allocation is allowed to exceed a region's buffer size (doing so will invoke a panic).
@@ -173,13 +173,7 @@ pub fn Region(alignment: Alignment) type {
         /// Options on how the region should behave
         opts: RegionOpts(alignment),
 
-        // OPTIMIZE :
-        // `resize` and `free` call `ownsSlice` while walking the chain from the head, which is O(n).
-        // Since the mothership owns bytes, you can compute regions[(@intFromPtr(p) - @intFromPtr(bytes)) / region_size] directly.
-        // If region_size is a power of two, that's a shift.
-        // Let's track the chain size on the head region so we can simply use `ownsSlice()` on short chains and the alternate method on long chains.
-
-        // OPTIMIZE : use hint strategy to configure iteration behavior (if we wanna compact versus always move forward)
+        // OPTIMIZE : use memory packing strategy to configure iteration behavior (if we wanna compact versus always move forward)
         // .compact (scan from the head) and .last_region (always append) are the two ends of the spectrum.
         // A cheap middle ground is a first_open hint.
         // Start the scan at a hint pointer, and advance it past a region once its remaining space falls under a threshold such as region_size / 8.
@@ -228,6 +222,7 @@ pub fn Region(alignment: Alignment) type {
                     .single_threaded => head.chain_len = head.chain_len.increment(),
                     .thread_safe => @atomicStore(ChainLength, &head.chain_len, head.chain_len.increment(), .release),
                 }
+                // TODO : modify the hints, if they exist
                 return new;
             }
             return null;
@@ -305,7 +300,7 @@ pub fn Region(alignment: Alignment) type {
             var resolved: *RegionSelf = head;
             var offset: u32 = mem.alignForward(u32, resolved.idx, @intCast(a.toByteUnits()));
             var remaining_space: u32 = resolved.len -| offset;
-            switch (head.opts.chain_strategy) {
+            switch (head.opts.packing_strategy) {
                 .compact => {
                     // iterate through each region to find available space
                     while (remaining_space < len) {
@@ -316,14 +311,17 @@ pub fn Region(alignment: Alignment) type {
                         remaining_space = resolved.len -| offset;
                     }
                 },
-                .last_region => |last| {
-                    resolved = last;
+                .last_region => |tail| {
+                    resolved = tail;
                     offset = mem.alignForward(u32, resolved.idx, @intCast(a.toByteUnits()));
                     remaining_space = resolved.len -| offset;
                     if (remaining_space < len) {
                         resolved = resolved.extend(head) orelse return null;
                         offset = 0;
                     }
+                },
+                else => {
+                    // TODO:
                 }
             }
             resolved.idx = offset + @as(u32, @intCast(len));
@@ -405,6 +403,7 @@ pub fn Region(alignment: Alignment) type {
                 return null;
             }
 
+            // TODO : use packing strategy
             var current: *RegionSelf = head;
             while (true) {
                 var idx: u32 = @atomicLoad(u32, &current.idx, .monotonic);
@@ -522,7 +521,7 @@ pub const Opts = struct {
         return @as(u64, self.region_size) * self.region_count;
     }
 
-    fn regionShift(self: Opts) u6 {
+    fn regionShift(self: Opts) std.math.Log2Int(u32) {
         return std.math.log2_int(u32, self.region_size);
     }
 };
@@ -532,10 +531,37 @@ pub fn RegionOpts(comptime alignment: Alignment) type {
         /// This is the ideal: one region chain owned by a single thread
         safety: Safety = .single_threaded,
         /// Chaining strategy (how we loop or don't loop through the chain to find the next available spot for allocation)
-        chain_strategy: union(HintStrategy) {
-            last_region: *Region(alignment),
+        packing_strategy: union(StrategyConfiguration) {
+            last_region,
+            first_open: usize,
             compact,
+            compact_limited: usize,
         } = .compact,
+
+        pub const StrategyConfiguration = union(MemoryPackingStrategy) {
+            /// Pointer to the tail of the chain; once the chain extends, new allocations always go to the tail
+            last_region: *Region(alignment),
+            /// Once a region's free space falls below a threshold, it is no longer eligible for new allocations
+            first_open: FirstOpenStrategy,
+            /// compact => start at the head and find the next hole (always a O(n) scan, but this strategy is ideal for larger regions where chaining almost never happens)
+            compact,
+            /// start iterating at the hint pointer
+            compact_limited: CompactLimitedStrategy,
+        };
+
+        pub const FirstOpenStrategy = struct {
+            /// region we start looking at first
+            hint: *Region(alignment),
+            /// once below this space threshold, a region is no longer eligible for new allocations
+            threshold: usize,
+        };
+
+        pub const CompactLimitedStrategy = struct {
+            /// region we start looking at first
+            hint: *Region(alignment),
+            /// look back to the last X regions of the chain and begin compacting from there
+            lookback: usize,
+        };
     };
 }
 
@@ -548,11 +574,15 @@ pub const Safety = enum {
 };
 
 /// Used to configure chain strategy
-pub const HintStrategy = enum {
+pub const MemoryPackingStrategy = enum {
     /// Always allocates in the last region, resulting in O(1) time but potentially more wasted space
     last_region,
+    /// Once a region's free space falls below a threshold, it is no longer eligible for new allocations
+    first_open,
     /// Will begin at the head and iterate through each region to see if we can fill the space with an allocation, resulting in O(n) operations
     compact,
+    /// Only find a hole for the last X regions in the chain (thin)
+    compact_limited,
 };
 
 const State = enum(u8) {
