@@ -357,7 +357,7 @@ pub fn Region(alignment: Alignment) type {
             }
 
             const add: usize = new_len - memory.len;
-            if (add + resolved.idx > resolved.mother_ship.opts.region_size) {
+            if (add + resolved.idx > resolved.len) {
                 // we can't resize into another region because regions aren't guaranteed to be contiguous
                 return false;
             }
