@@ -68,7 +68,8 @@ pub fn MotherShip(comptime alignment: Alignment) type {
         }
 
         /// Claim a region: This operation is always thread safe.
-        pub fn claimRegion(self: *MotherShipSelf, opts: RegionOpts(alignment)) ?*Region(alignment) {
+        pub fn claimRegion(self: *MotherShipSelf, opts: RegionOpts) ?*Region(alignment) {
+            // TODO : new union for this method; the opts are different then the StrategyConfiguration, which is used internally
             while (!self.lock.tryLock()) {}
             defer self.lock.unlock();
             // TODO : apply memory packing configurations
@@ -103,13 +104,21 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             self.free_list.first = &region.node;
         }
 
-        fn claimRegionLocked(self: *MotherShipSelf, region_opts: RegionOpts(alignment), state: State) ?*Region(alignment) {
+        fn claimRegionLocked(self: *MotherShipSelf, region_opts: RegionOpts, state: State) ?*Region(alignment) {
             assert(self.lock == .locked);
 
             if (self.free_list.popFirst()) |free| {
                 free.next = null; // dissociate this from other free regions
                 const new_region: *Region(alignment) = @alignCast(@fieldParentPtr("node", free));
-                new_region.opts = region_opts;
+                new_region.opts = .{
+                    .safety = region_opts.safety,
+                    .packing_strategy = switch (region_opts.packing_strategy) {
+                        .last_region => .last_region,
+                        .first_open => |limit| .{ .first_open = limit },
+                        .compact => .compact,
+                        .compact_limited => |limit| .{ .compact_limited = limit },
+                    },
+                };
                 new_region.state = state;
                 return new_region;
             }
@@ -171,7 +180,8 @@ pub fn Region(alignment: Alignment) type {
         /// State of the region
         state: State,
         /// Options on how the region should behave
-        opts: RegionOpts(alignment),
+        /// FIXME : This needs to our internal configuration object
+        opts: RegionOpts,
 
         // OPTIMIZE : use memory packing strategy to configure iteration behavior (if we wanna compact versus always move forward)
         // .compact (scan from the head) and .last_region (always append) are the two ends of the spectrum.
@@ -220,7 +230,10 @@ pub fn Region(alignment: Alignment) type {
             if (self.mother_ship.extendRegion(self)) |new| {
                 switch (self.opts.safety) {
                     .single_threaded => head.chain_len = head.chain_len.increment(),
-                    .thread_safe => @atomicStore(ChainLength, &head.chain_len, head.chain_len.increment(), .release),
+                    .thread_safe => {
+                        const chain_len: *std.atomic.Value(u32) = @ptrCast(&head.chain_len);
+                        _ = chain_len.fetchAdd(1, .release);
+                    },
                 }
                 // TODO : modify the hints, if they exist
                 return new;
@@ -309,15 +322,6 @@ pub fn Region(alignment: Alignment) type {
                             return null;
                         offset = mem.alignForward(u32, resolved.idx, @intCast(a.toByteUnits()));
                         remaining_space = resolved.len -| offset;
-                    }
-                },
-                .last_region => |tail| {
-                    resolved = tail;
-                    offset = mem.alignForward(u32, resolved.idx, @intCast(a.toByteUnits()));
-                    remaining_space = resolved.len -| offset;
-                    if (remaining_space < len) {
-                        resolved = resolved.extend(head) orelse return null;
-                        offset = 0;
                     }
                 },
                 else => {
@@ -488,6 +492,31 @@ pub fn Region(alignment: Alignment) type {
             const new_idx: u32 = current_idx - @as(u32, @intCast(memory.len));
             _ = @cmpxchgStrong(u32, &resolved.idx, current_idx, new_idx, .release, .monotonic);
         }
+
+        const StrategyConfiguration = union(MemoryPackingStrategy) {
+            /// Pointer to the tail of the chain; once the chain extends, new allocations always go to the tail
+            last_region: *Region(alignment),
+            /// Once a region's free space falls below a threshold, it is no longer eligible for new allocations
+            first_open: FirstOpenStrategy,
+            /// compact => start at the head and find the next hole (always a O(n) scan, but this strategy is ideal for larger regions where chaining almost never happens)
+            compact,
+            /// start iterating at the hint pointer
+            compact_limited: CompactLimitedStrategy,
+        };
+
+        const FirstOpenStrategy = struct {
+            /// region we start looking at first
+            hint: *Region(alignment),
+            /// once below this space threshold, a region is no longer eligible for new allocations
+            threshold: u32,
+        };
+
+        const CompactLimitedStrategy = struct {
+            /// region we start looking at first
+            hint: *Region(alignment),
+            /// look back to the last X regions of the chain and begin compacting from there
+            lookback: u32,
+        };
     };
 }
 
@@ -526,44 +555,21 @@ pub const Opts = struct {
     }
 };
 
-pub fn RegionOpts(comptime alignment: Alignment) type {
-    return struct {
-        /// This is the ideal: one region chain owned by a single thread
-        safety: Safety = .single_threaded,
-        /// Chaining strategy (how we loop or don't loop through the chain to find the next available spot for allocation)
-        packing_strategy: union(StrategyConfiguration) {
-            last_region,
-            first_open: usize,
-            compact,
-            compact_limited: usize,
-        } = .compact,
-
-        pub const StrategyConfiguration = union(MemoryPackingStrategy) {
-            /// Pointer to the tail of the chain; once the chain extends, new allocations always go to the tail
-            last_region: *Region(alignment),
-            /// Once a region's free space falls below a threshold, it is no longer eligible for new allocations
-            first_open: FirstOpenStrategy,
-            /// compact => start at the head and find the next hole (always a O(n) scan, but this strategy is ideal for larger regions where chaining almost never happens)
-            compact,
-            /// start iterating at the hint pointer
-            compact_limited: CompactLimitedStrategy,
-        };
-
-        pub const FirstOpenStrategy = struct {
-            /// region we start looking at first
-            hint: *Region(alignment),
-            /// once below this space threshold, a region is no longer eligible for new allocations
-            threshold: usize,
-        };
-
-        pub const CompactLimitedStrategy = struct {
-            /// region we start looking at first
-            hint: *Region(alignment),
-            /// look back to the last X regions of the chain and begin compacting from there
-            lookback: usize,
-        };
-    };
-}
+pub const RegionOpts = struct {
+    /// This is the ideal: one region chain owned by a single thread
+    safety: Safety = .single_threaded,
+    /// Chaining strategy (how we loop or don't loop through the chain to find the next available spot for allocation)
+    packing_strategy: union(MemoryPackingStrategy) {
+        /// Always allocates in the last region, resulting in O(1) time but potentially more wasted space
+        last_region,
+        /// Once a region's free space falls below a threshold, it is no longer eligible for new allocations
+        first_open: u32,
+        /// Will begin at the head and iterate through each region to see if we can fill the space with an allocation, resulting in O(n) operations
+        compact,
+        /// Only find a hole for the last X regions in the chain (think compact with a subset of the chain)
+        compact_limited: u32,
+    } = .compact,
+};
 
 /// Region safety:
 /// `.single_threaded` assumes that only 1 thread has access to a region chain, which is ideal.
@@ -581,7 +587,7 @@ pub const MemoryPackingStrategy = enum {
     first_open,
     /// Will begin at the head and iterate through each region to see if we can fill the space with an allocation, resulting in O(n) operations
     compact,
-    /// Only find a hole for the last X regions in the chain (thin)
+    /// Only find a hole for the last X regions in the chain (think compact with a subset of the chain)
     compact_limited,
 };
 
