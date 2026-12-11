@@ -24,6 +24,8 @@ pub fn MotherShip(comptime alignment: Alignment) type {
 
         const MotherShipSelf = @This();
 
+        const undefined_region_ptr: *Region(alignment) = @ptrFromInt(Alignment.of(Region(alignment)).forward(0xDEADBEEF));
+
         /// Initialize the full buffer and regions.
         /// The memory location of the mother ship should be pinned at this point and should never move because every region points back to the mother ship.
         pub fn init(self: *MotherShipSelf, gpa: Allocator, opts: Opts) Allocator.Error!void {
@@ -69,11 +71,19 @@ pub fn MotherShip(comptime alignment: Alignment) type {
 
         /// Claim a region: This operation is always thread safe.
         pub fn claimRegion(self: *MotherShipSelf, opts: RegionOpts) ?*Region(alignment) {
-            // TODO : new union for this method; the opts are different then the StrategyConfiguration, which is used internally
             while (!self.lock.tryLock()) {}
             defer self.lock.unlock();
-            // TODO : apply memory packing configurations
-            return self.claimRegionLocked(opts, .head);
+
+            if (self.claimRegionLocked(opts, .head)) |new| {
+                switch (new.opts.packing_strategy) {
+                    .last_region => |*hint| hint.* = new,
+                    .first_open => |*f| f.hint = new,
+                    .compact_limited => |*c| c.hint = new,
+                    .compact => {},
+                }
+                return new;
+            }
+            return null;
         }
 
         /// Reclaims the entire chain into the free list.
@@ -81,7 +91,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
         /// `safety` only configures the region safety if multiple threads share this region.
         pub fn reclaimRegion(self: *MotherShipSelf, region: *Region(alignment)) void {
             var current: ?*Region(alignment) = region;
-            var tail: *Region(alignment) = undefined; // guaranteed assignment because we'll iterate through the loop at least once
+            var tail: *Region(alignment) = undefined_region_ptr; // guaranteed assignment because we'll iterate through the loop at least once
             while (current) |r| {
                 // assume thread-safe is necessary; this is practically neglible since reclaims are a cold path
                 @atomicStore(u32, &r.idx, 0, .release);
@@ -110,13 +120,19 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             if (self.free_list.popFirst()) |free| {
                 free.next = null; // dissociate this from other free regions
                 const new_region: *Region(alignment) = @alignCast(@fieldParentPtr("node", free));
+                // Leave hints undefined...
+                // They will be assigned on the head region, but we don't know the context of who's calling this method.
                 new_region.opts = .{
                     .safety = region_opts.safety,
                     .packing_strategy = switch (region_opts.packing_strategy) {
-                        .last_region => .last_region,
-                        .first_open => |limit| .{ .first_open = limit },
+                        .last_region => .{ .last_region = undefined_region_ptr },
+                        .first_open => |threshold| .{
+                            .first_open = .{ .threshold = threshold, .hint = undefined_region_ptr },
+                        },
                         .compact => .compact,
-                        .compact_limited => |limit| .{ .compact_limited = limit },
+                        .compact_limited => |limit| .{
+                            .compact_limited = .{ .lookback = limit, .hint = undefined_region_ptr },
+                        },
                     },
                 };
                 new_region.state = state;
@@ -136,7 +152,16 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             }
 
             assert(region.node.next == null); // we should always be at the end of the chain before extending
-            if (self.claimRegionLocked(region.opts, .vassal)) |new| {
+            const region_opts: RegionOpts = .{
+                .safety = region.opts.safety,
+                .packing_strategy = switch (region.opts.packing_strategy) {
+                    .last_region => .last_region,
+                    .first_open => |f| .{ .first_open = f.threshold },
+                    .compact => .compact,
+                    .compact_limited => |limited| .{ .compact_limited = limited.lookback },
+                },
+            };
+            if (self.claimRegionLocked(region_opts, .vassal)) |new| {
                 assert(new.node.next == null); // new regions should always be isolated nodes
                 assert(new.idx == 0);
                 switch (region.opts.safety) {
@@ -180,8 +205,7 @@ pub fn Region(alignment: Alignment) type {
         /// State of the region
         state: State,
         /// Options on how the region should behave
-        /// FIXME : This needs to our internal configuration object
-        opts: RegionOpts,
+        opts: Configuration,
 
         // OPTIMIZE : use memory packing strategy to configure iteration behavior (if we wanna compact versus always move forward)
         // .compact (scan from the head) and .last_region (always append) are the two ends of the spectrum.
@@ -226,16 +250,59 @@ pub fn Region(alignment: Alignment) type {
             self.mother_ship.reclaimRegion(self);
         }
 
+        /// Updates the hint on `head` if successfully extended
         fn extend(self: *RegionSelf, head: *RegionSelf) ?*RegionSelf {
-            if (self.mother_ship.extendRegion(self)) |new| {
-                switch (self.opts.safety) {
+            if (head.mother_ship.extendRegion(self)) |new| {
+                switch (head.opts.safety) {
                     .single_threaded => head.chain_len = head.chain_len.increment(),
                     .thread_safe => {
                         const chain_len: *std.atomic.Value(u32) = @ptrCast(&head.chain_len);
                         _ = chain_len.fetchAdd(1, .release);
                     },
                 }
-                // TODO : modify the hints, if they exist
+                // modify hints if applicable...
+                // FIXME : probably need CAS loop on .thread_safe
+                switch (head.opts.packing_strategy) {
+                    .last_region => |*hint| switch (head.opts.safety) {
+                        .single_threaded => hint.* = new,
+                        .thread_safe => @atomicStore(*RegionSelf, hint, new, .release),
+                    },
+                    .first_open => |*f| {
+                        var region: *RegionSelf = switch (head.opts.safety) {
+                            .single_threaded => f.hint,
+                            .thread_safe => @atomicLoad(*RegionSelf, &f.hint, .monotonic),
+                        };
+                        var space_remaining: u32 = region.len - region.idx;
+                        while (space_remaining < f.threshold) : (space_remaining = region.len - region.idx) {
+                            region = region.nextRegion() orelse panic(
+                                "Expected to find at least one region with at least {d} space left, but none were found after extending",
+                                .{f.threshold},
+                            );
+                        }
+                        switch (head.opts.safety) {
+                            .single_threaded => f.hint = region,
+                            .thread_safe => @atomicStore(*RegionSelf, &f.hint, region, .release),
+                        }
+                    },
+                    .compact_limited => |*c| {
+                        if (c.lookback >= @backingInt(head.chain_len)) {
+                            c.hint = head;
+                        } else {
+                            const limit: u32 = @backingInt(head.chain_len) - c.lookback;
+                            var i: u32 = 0;
+                            var region: *RegionSelf = head;
+                            while (i < limit) : (i += 1) region = region.nextRegion() orelse panic(
+                                "Expected {d} regions according to the chain length on the head region, but only {d} were found.",
+                                .{ @backingInt(head.chain_len), i + 1 },
+                            );
+                            switch (head.opts.safety) {
+                                .single_threaded => c.hint = region,
+                                .thread_safe => @atomicStore(*RegionSelf, &c.hint, region, .release),
+                            }
+                        }
+                    },
+                    .compact => {},
+                }
                 return new;
             }
             return null;
@@ -310,24 +377,24 @@ pub fn Region(alignment: Alignment) type {
                 return null;
             }
 
-            var resolved: *RegionSelf = head;
+            var resolved: *RegionSelf = switch (head.opts.packing_strategy) {
+                .first_open => |f| f.hint,
+                .last_region => |last| last,
+                .compact => head,
+                .compact_limited => |c| c.hint,
+            };
+
+            // iterate through each region to find available space
             var offset: u32 = mem.alignForward(u32, resolved.idx, @intCast(a.toByteUnits()));
             var remaining_space: u32 = resolved.len -| offset;
-            switch (head.opts.packing_strategy) {
-                .compact => {
-                    // iterate through each region to find available space
-                    while (remaining_space < len) {
-                        resolved = resolved.nextRegion() orelse
-                            resolved.extend(head) orelse
-                            return null;
-                        offset = mem.alignForward(u32, resolved.idx, @intCast(a.toByteUnits()));
-                        remaining_space = resolved.len -| offset;
-                    }
-                },
-                else => {
-                    // TODO:
-                }
+            while (remaining_space < len) {
+                resolved = resolved.nextRegion() orelse
+                    resolved.extend(head) orelse
+                    return null;
+                offset = mem.alignForward(u32, resolved.idx, @intCast(a.toByteUnits()));
+                remaining_space = resolved.len -| offset;
             }
+
             resolved.idx = offset + @as(u32, @intCast(len));
             return resolved.ptr + offset;
         }
@@ -407,19 +474,24 @@ pub fn Region(alignment: Alignment) type {
                 return null;
             }
 
-            // TODO : use packing strategy
-            var current: *RegionSelf = head;
+            var resolved: *RegionSelf = switch (head.opts.packing_strategy) {
+                .first_open => |*f| @atomicLoad(*RegionSelf, &f.hint, .acquire),
+                .last_region => |*last| @atomicLoad(*RegionSelf, last, .acquire),
+                .compact => head,
+                .compact_limited => |*c| @atomicLoad(*RegionSelf, &c.hint, .acquire),
+            };
+
             while (true) {
-                var idx: u32 = @atomicLoad(u32, &current.idx, .monotonic);
+                var idx: u32 = @atomicLoad(u32, &resolved.idx, .monotonic);
                 region_loop: while (true) {
                     const offset: u32 = mem.alignForward(u32, idx, @intCast(a.toByteUnits()));
                     const new_idx: u32 = offset + @as(u32, @intCast(len));
-                    if (new_idx > current.len) break :region_loop; // doesn't fit; move down the chain
-                    idx = @cmpxchgWeak(u32, &current.idx, idx, new_idx, .acquire, .monotonic) orelse
-                        return current.ptr + offset; // success!
+                    if (new_idx > resolved.len) break :region_loop; // doesn't fit; move down the chain
+                    idx = @cmpxchgWeak(u32, &resolved.idx, idx, new_idx, .acquire, .monotonic) orelse
+                        return resolved.ptr + offset; // success!
                 }
-                current = current.nextRegion() orelse
-                    current.extend(head) orelse
+                resolved = resolved.nextRegion() orelse
+                    resolved.extend(head) orelse
                     return null; // we're outta regions
             }
         }
@@ -492,6 +564,11 @@ pub fn Region(alignment: Alignment) type {
             const new_idx: u32 = current_idx - @as(u32, @intCast(memory.len));
             _ = @cmpxchgStrong(u32, &resolved.idx, current_idx, new_idx, .release, .monotonic);
         }
+
+        const Configuration = struct {
+            safety: Safety = .single_threaded,
+            packing_strategy: StrategyConfiguration = .compact,
+        };
 
         const StrategyConfiguration = union(MemoryPackingStrategy) {
             /// Pointer to the tail of the chain; once the chain extends, new allocations always go to the tail
