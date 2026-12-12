@@ -225,6 +225,7 @@ pub fn Region(alignment: Alignment) type {
 
         /// Choose `.single_threaded` if you anticipate a region chain belonging to a single thread.
         /// Otherwise, `.thread_safe` can handle multiple threads sharing the same region chain.
+        /// Only call this method on the head of a region chain; assertions in allocator implementions ensure we're at the head of the chain.
         pub fn allocator(self: *RegionSelf) Allocator {
             return .{
                 .ptr = self,
@@ -621,7 +622,9 @@ pub const RegionOpts = struct {
     /// This is the ideal: one region chain owned by a single thread
     safety: Safety = .single_threaded,
     /// Chaining strategy (how we loop or don't loop through the chain to find the next available spot for allocation)
-    packing_strategy: union(MemoryPackingStrategy) {
+    packing_strategy: PackingStrategyConfiguration = .compact,
+
+    pub const PackingStrategyConfiguration = union(MemoryPackingStrategy) {
         /// Always allocates in the last region, resulting in O(1) time but potentially more wasted space
         last_region,
         /// Once a region's free space falls below a threshold, it is no longer eligible for new allocations
@@ -630,7 +633,7 @@ pub const RegionOpts = struct {
         compact,
         /// Only find a hole for the last X regions in the chain (think compact with a subset of the chain)
         compact_limited: u32,
-    } = .compact,
+    };
 };
 
 /// Region safety:
@@ -653,18 +656,31 @@ pub const MemoryPackingStrategy = enum {
     compact_limited,
 };
 
+/// Internal region state
 const State = enum(u8) {
+    /// Region is in the mother ship's free_list
     inactive,
+    /// This is the head of an active chain
     head,
+    /// This is a node in an active chain but not the head
     vassal,
 };
 
 const landmine = @import("minefield.zig").set(enum { init_bytes, init_regions }, error{OutOfMemory});
-const log = std.log.scoped(.region_allocator);
+
+const log = if (builtin.is_test) struct {
+    var null_logger: Io.Writer.Discarding = .init(&.{});
+
+    fn err(comptime msg: []const u8, args: anytype) void {
+        if (testing.log_level == .debug) {
+            std.debug.print("region_allocator [err]: " ++ msg ++ "\n", args);
+        } else {
+            null_logger.writer.print(msg, args) catch {};
+        }
+    }
+} else std.log.scoped(.region_allocator);
 
 // TODO : More basic tests to write
-// An overflow chain test: a small region size, enough allocations to span 3+ regions, then freeChain and claim all regions again. This catches bugs 1 and 3 immediately.
-// An exact-fit test for resize growth and shrink.
 // A multi-threaded test with several threads sharing one .thread_safe chain, run under -fsanitize-thread. This exercises bugs 2, 4 and 5.
 
 test "MotherShip init" {
@@ -698,12 +714,130 @@ test "Region alloc" {
         gpa.free(buf); // should succeed because it's the last allocation
         try testing.expectEqual(0, region.idx);
     }
+    {
+        const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.NoRegionsLeft;
+        defer region.freeChain();
+        const gpa: Allocator = region.allocator();
+
+        const allocation_1: []u8 = try gpa.alloc(u8, 10);
+        try testing.expectEqual(10, region.idx);
+
+        const allocation_2: []u8 = try gpa.alloc(u8, 10);
+        try testing.expectEqual(20, region.idx);
+
+        // should be no-op since allocation 1 was not the last allocation
+        gpa.free(allocation_1);
+        try testing.expectEqual(20, region.idx);
+        gpa.free(allocation_2);
+        try testing.expectEqual(10, region.idx);
+        gpa.free(allocation_1);
+        try testing.expectEqual(0, region.idx);
+    }
+    {
+        const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.NoRegionsLeft;
+        var should_free: bool = true;
+        defer if (should_free) region.freeChain();
+        const gpa: Allocator = region.allocator();
+
+        _ = try gpa.alloc(u8, opts.region_size);
+        _ = try gpa.alloc(u8, opts.region_size);
+        try testing.expectEqual(2, @backingInt(region.chain_len));
+        try testing.expect(region.nextRegion() != null);
+
+        _ = try gpa.alloc(u8, opts.region_size);
+        try testing.expectEqual(3, @backingInt(region.chain_len));
+
+        _ = try gpa.alloc(u8, opts.region_size);
+        try testing.expectEqual(4, @backingInt(region.chain_len));
+
+        // okay, we've used all the regions in the mother ship now, so any allocation will return an OOM
+        try testing.expectError(error.OutOfMemory, gpa.alloc(u8, 1));
+        region.freeChain();
+        should_free = false;
+        try testing.expectEqual(4, mother_ship.free_list.len());
+    }
+    // negative cases...
+    {
+        const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.NoRegionsLeft;
+        defer region.freeChain();
+        const gpa: Allocator = region.allocator();
+
+        try testing.expectError(error.OutOfMemory, gpa.alloc(u8, opts.region_size + 1));
+        try testing.expectError(error.OutOfMemory, gpa.alignedAlloc(u8, .@"16", 1));
+    }
+}
+test "region remap/resize" {
+    const opts: Opts = .{ .region_size = 256, .region_count = 4 };
+    var mother_ship: MotherShip(.@"8") = undefined;
+    try mother_ship.init(testing.allocator, opts);
+    defer mother_ship.deinit(testing.allocator);
+
+    {
+        const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.NoRegionsLeft;
+        defer region.freeChain();
+        const gpa: Allocator = region.allocator();
+
+        const old_allocation: []u8 = try gpa.alloc(u8, 10);
+        const to_change: []u8 = try gpa.alloc(u8, 10);
+        const changed: ?[]u8 = gpa.remap(to_change, 20);
+        try testing.expect(changed != null);
+
+        // shouldn't be able to increase size of old allocation
+        try testing.expect(gpa.remap(old_allocation, 12) == null);
+        // can make old allocation smaller, however
+        const old_allocation_changed: ?[]u8 = gpa.remap(old_allocation, 8);
+        try testing.expect(old_allocation_changed != null);
+    }
+}
+test "thread_safe" {
+    const opts: Opts = .{ .region_size = 256, .region_count = 4 };
+    var mother_ship: MotherShip(.@"8") = undefined;
+    try mother_ship.init(testing.allocator, opts);
+    defer mother_ship.deinit(testing.allocator);
+
+    var group: Io.Group = .init;
+    defer group.cancel(testing.io);
+
+    const test_cases: []const RegionOpts.PackingStrategyConfiguration = &.{
+        .compact,
+        .last_region,
+        .{ .compact_limited = 2 },
+        .{ .first_open = 16 },
+    };
+    for (test_cases) |case| {
+        const region: *Region(.@"8") = mother_ship.claimRegion(.{ .safety = .thread_safe, .packing_strategy = case }) orelse return error.NoRegionsLeft;
+        defer region.freeChain();
+        for (0..20) |_| {
+            try group.concurrent(testing.io, struct {
+                fn worker(io: Io, gpa: Allocator, strategy: MemoryPackingStrategy) void {
+                    // TODO : challenge specific things based on the specific configuration test case
+                    _ = strategy;
+
+                    // randomly sleep
+                    var rand_seed: u64 = undefined;
+                    io.random(@as(*[8]u8, @ptrCast(&rand_seed)));
+                    var prng: std.Random.DefaultPrng = .init(rand_seed);
+                    io.sleep(.fromMilliseconds(prng.random().intRangeAtMost(i64, 0, 100)), .awake) catch {};
+
+                    const memory: []u8 = gpa.alloc(u8, 14) catch return;
+                    defer gpa.free(memory);
+                    if (gpa.resize(memory, 16)) {
+                        @memset(memory, 0x88);
+                    } else {
+                        @memset(memory, 0x77);
+                    }
+                }
+            }.worker, .{ testing.io, region.allocator(), case });
+        }
+        try group.await(testing.io);
+    }
 }
 
 const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
 const testing = std.testing;
+const Io = std.Io;
 const Allocator = mem.Allocator;
 const Alignment = mem.Alignment;
 const SinglyLinkedList = std.SinglyLinkedList;
