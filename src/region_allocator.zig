@@ -304,7 +304,7 @@ pub fn Region(alignment: Alignment) type {
                 (@intFromPtr(slice.ptr) + slice.len) <= (@intFromPtr(container.ptr) + container.len);
         }
 
-        fn isLastAllocation(self: *RegionSelf, buf: []u8, safety: union(Safety) { single_threaded, thread_safe: *u32 }) bool {
+        fn isLastAllocation(self: *RegionSelf, buf: []u8, safety: union(root.Concurrency) { single_threaded, thread_safe: *u32 }) bool {
             const current_idx: u32 = switch (safety) {
                 .single_threaded => self.idx,
                 .thread_safe => |out_current_idx| atomic: {
@@ -552,7 +552,7 @@ pub fn Region(alignment: Alignment) type {
         }
 
         const Configuration = struct {
-            safety: Safety = .single_threaded,
+            safety: root.Concurrency = .single_threaded,
             packing_strategy: StrategyConfiguration = .compact,
         };
 
@@ -596,7 +596,7 @@ pub const ChainLength = enum(u32) {
         return @fromBackingInt(@backingInt(self) + 1);
     }
 
-    fn shouldIterate(self: *const ChainLength, safety: Safety) bool {
+    fn shouldIterate(self: *const ChainLength, safety: root.Concurrency) bool {
         return switch (safety) {
             .single_threaded => @backingInt(self.*),
             .thread_safe => @backingInt(@atomicLoad(ChainLength, self, .acquire)),
@@ -620,7 +620,7 @@ pub const Opts = struct {
 
 pub const RegionOpts = struct {
     /// This is the ideal: one region chain owned by a single thread
-    safety: Safety = .single_threaded,
+    safety: root.Concurrency = .single_threaded,
     /// Chaining strategy (how we loop or don't loop through the chain to find the next available spot for allocation)
     packing_strategy: PackingStrategyConfiguration = .compact,
 
@@ -634,14 +634,6 @@ pub const RegionOpts = struct {
         /// Only find a hole for the last X regions in the chain (think compact with a subset of the chain)
         compact_limited: u32,
     };
-};
-
-/// Region safety:
-/// `.single_threaded` assumes that only 1 thread has access to a region chain, which is ideal.
-/// `.thread_safe` allows multiple threads to share a region chain.
-pub const Safety = enum {
-    single_threaded,
-    thread_safe,
 };
 
 /// Used to configure chain strategy
@@ -674,6 +666,14 @@ const log = if (builtin.is_test) struct {
     fn err(comptime msg: []const u8, args: anytype) void {
         if (testing.log_level == .debug) {
             std.debug.print("region_allocator [err]: " ++ msg ++ "\n", args);
+        } else {
+            null_logger.writer.print(msg, args) catch {};
+        }
+    }
+
+    fn debug(comptime msg: []const u8, args: anytype) void {
+        if (testing.log_level == .debug) {
+            std.debug.print("region_allocator [debug]: " ++ msg ++ "\n", args);
         } else {
             null_logger.writer.print(msg, args) catch {};
         }
@@ -790,7 +790,7 @@ test "region remap/resize" {
     }
 }
 test "thread_safe" {
-    const opts: Opts = .{ .region_size = 256, .region_count = 4 };
+    const opts: Opts = .{ .region_size = 64, .region_count = 4 };
     var mother_ship: MotherShip(.@"8") = undefined;
     try mother_ship.init(testing.allocator, opts);
     defer mother_ship.deinit(testing.allocator);
@@ -807,27 +807,33 @@ test "thread_safe" {
     for (test_cases) |case| {
         const region: *Region(.@"8") = mother_ship.claimRegion(.{ .safety = .thread_safe, .packing_strategy = case }) orelse return error.NoRegionsLeft;
         defer region.freeChain();
-        for (0..20) |_| {
+        for (0..20) |i| {
             try group.concurrent(testing.io, struct {
-                fn worker(io: Io, gpa: Allocator, strategy: MemoryPackingStrategy) void {
+                fn worker(io: Io, gpa: Allocator, strategy: MemoryPackingStrategy, id: usize) void {
                     // TODO : challenge specific things based on the specific configuration test case
-                    _ = strategy;
 
                     // randomly sleep
                     var rand_seed: u64 = undefined;
                     io.random(@as(*[8]u8, @ptrCast(&rand_seed)));
                     var prng: std.Random.DefaultPrng = .init(rand_seed);
-                    io.sleep(.fromMilliseconds(prng.random().intRangeAtMost(i64, 0, 100)), .awake) catch {};
+                    io.sleep(
+                        .fromMilliseconds(prng.random().intRangeAtMost(i64, 10, 150)),
+                        .awake,
+                    ) catch {};
 
-                    const memory: []u8 = gpa.alloc(u8, 14) catch return;
+                    const memory: []u8 = gpa.alloc(u8, 14) catch {
+                        log.debug("Worker {d} encountered OOM ({t})", .{ id, strategy });
+                        return;
+                    };
                     defer gpa.free(memory);
                     if (gpa.resize(memory, 16)) {
                         @memset(memory, 0x88);
                     } else {
                         @memset(memory, 0x77);
                     }
+                    log.debug("Worker {d} complete ({t}): {x}", .{ id, strategy, memory });
                 }
-            }.worker, .{ testing.io, region.allocator(), case });
+            }.worker, .{ testing.io, region.allocator(), case, i });
         }
         try group.await(testing.io);
     }
@@ -835,6 +841,7 @@ test "thread_safe" {
 
 const std = @import("std");
 const builtin = @import("builtin");
+const root = @import("root.zig");
 const mem = std.mem;
 const testing = std.testing;
 const Io = std.Io;

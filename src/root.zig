@@ -24,6 +24,8 @@ pub const MemCacheAligned = mem_cache.Aligned;
 pub const Uuid = @import("uuid.zig").Uuid;
 /// Region allocator for dividing a buffer into X regions that can chain together
 pub const region_allocator = @import("region_allocator.zig");
+/// Benchmarking
+pub const benchmark = @import("benchmark.zig");
 
 /// A managed value is useful when memory won't be or can't be freed after doing the work to create said value.
 /// However, when this managed value is freed, all memory allocated when it was created will also be freed.
@@ -94,6 +96,30 @@ pub fn Managed(comptime T: type) type {
         }
     };
 }
+
+pub const Concurrency = enum {
+    single_threaded,
+    thread_safe,
+};
+
+pub const SpinLock = union(Concurrency) {
+    single_threaded,
+    thread_safe: std.atomic.Mutex,
+
+    pub fn tryLock(self: *SpinLock) bool {
+        return switch (self.*) {
+            .single_threaded => true,
+            .thread_safe => |*mutex| mutex.tryLock(),
+        };
+    }
+
+    pub fn unlock(self: *SpinLock) void {
+        switch (self.*) {
+            .single_threaded => {},
+            .thread_safe => |*mutex| mutex.unlock(),
+        }
+    }
+};
 
 /// Intern segments of `[]const u8` for better memory storage.
 /// Note that this structure is expected only to grow.
@@ -231,6 +257,7 @@ comptime {
     _ = MemCache;
     _ = InternedByteArray;
     _ = region_allocator;
+    _ = benchmark;
 }
 
 const std = @import("std");
