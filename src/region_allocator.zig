@@ -267,7 +267,7 @@ pub fn Region(alignment: Alignment) type {
                         },
                         .compact_limited => |*c| if (@backingInt(incremented) > c.lookback) {
                             // hint index is max(0, len- lookback), so each extension advanced it by one
-                            c.hint = c.hint.nextRegion().?;
+                            c.hint = c.hint.nextRegion() orelse c.hint;
                         }
                     }
                 },

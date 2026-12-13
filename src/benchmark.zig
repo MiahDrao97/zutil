@@ -1,20 +1,112 @@
 //! Benchmarking module - very primitive
 
-pub fn run(opts: Opts, testFn: anytype, args: std.meta.ArgsTuple(@TypeOf(testFn))) error{CouldNotCompleteBenchmark}!void {
-    for (0..opts.runs) |_| {
-        @call(.auto, testFn, args) catch return error.CouldNotCompleteBenchmark;
-    }
-}
+/// Runs a benchmark
+pub const Runner = struct {
+    /// Optionally can track allocations that occur during a run in the benchmark
+    tracked_allocator: ?SafeAllocator,
+    /// Used internally by the runner
+    internal_allocator: Allocator,
 
+    const log = std.log.scoped(.@"benchmark.Runner");
+
+    pub const Error = error{ CannotComplete, MemoryLeak } || Allocator.Error;
+
+    /// Initialize a runner, configuring whether or not it should track allocations.
+    /// If you wish to track allocations, make sure to use the result of `trackedAllocator()` for the benchmark's `Allocator` argument, if one exists.
+    pub fn init(
+        gpa: Allocator,
+        track_allocations: union(enum) { track_allocations: SafeAllocator.Options, no_allocation_tracking },
+    ) Runner {
+        return .{
+            .internal_allocator = gpa,
+            .tracked_allocator = switch (track_allocations) {
+                .track_allocations => |opts| .init(gpa, opts),
+                .no_allocation_tracking => null,
+            },
+        };
+    }
+
+    /// Assumes `tracked_allocator` is not null.
+    pub fn trackedAllocator(self: *Runner) Allocator {
+        return self.tracked_allocator.?.allocator();
+    }
+
+    /// Run a benchmark, configuring how often to run it.
+    /// If a benchmark function returns an error, we will halt.
+    /// `testFn` must coerce to `TError!void`, where `TError` is any error set.
+    pub fn run(self: Runner, io: Io, opts: Opts, testFn: anytype, args: std.meta.ArgsTuple(@TypeOf(testFn))) Error!Results {
+        const time_meter_buf: []i96 = try self.internal_allocator.alloc(i96, opts.runs);
+        errdefer self.internal_allocator.free(time_meter_buf);
+
+        const allocations_meter_buf: ?[]usize = if (self.tracked_allocator) |_|
+            try self.internal_allocator.alloc(usize, opts.runs)
+        else
+            null;
+        errdefer if (allocations_meter_buf) |buf| self.internal_allocator.free(buf);
+
+        var results: Results = .{
+            .total_time_elapsed_ns = 0,
+            .allocations = if (allocations_meter_buf) |buf| .init(buf, .no_overflow, .single_threaded) else null,
+            .elapsed_time_meter = .init(time_meter_buf, .no_overflow, .single_threaded),
+        };
+        const start_time: Io.Timestamp = .now(io, .real);
+        for (0..opts.runs) |i| {
+            const run_start_time: Io.Timestamp = .now(io, .real);
+            const run_result: meta.ErrorComponent(testFn)!void = @call(.auto, testFn, args);
+            run_result catch |err| {
+                if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                log.err("Encountered error on benchmark run {d}: {t}", .{ i, err });
+                return error.CannotComplete;
+            };
+
+            // cleanup
+            const run_end_time: Io.Timestamp = run_start_time.untilNow(io, .real);
+            std.debug.assert(results.elapsed_time_meter.record(run_end_time.nanoseconds));
+            if (self.tracked_allocator) |*safe_allocator| {
+                if (results.allocations) |*tracked_allocations| {
+                    std.debug.assert(tracked_allocations.record(safe_allocator.allocs_entry_count));
+                }
+                const safe_allocator_opts: SafeAllocator.Options = .{
+                    .stack_trace_size = safe_allocator.stack_trace_size,
+                    .check_write_after_free = safe_allocator.check_write_after_free,
+                    .canary = safe_allocator.canary,
+                    .bucket_size_log2 = safe_allocator.bucket_size_log2,
+                    .block_size_log2 = safe_allocator.block_size_log2,
+                };
+                const leaked: usize = safe_allocator.deinit();
+                if (leaked > 0) {
+                    log.err("Benchmark run {d} leaked {d} allocations.", .{ i, leaked });
+                    return error.MemoryLeak;
+                }
+                safe_allocator.* = .init(self.internal_allocator, safe_allocator_opts);
+            }
+        }
+        results.total_time_elapsed_ns = start_time.untilNow(io, .real).nanoseconds;
+        if (self.tracked_allocator) |safe_allocator| {
+            results = safe_allocator.allocs_entry_count;
+        }
+        return results;
+    }
+};
+
+/// Configure benchmarking
 pub const Opts = struct {
     runs: u32 = 1000,
-    // TODO : How to ensure all allocations are tracked through our controlled SafeAllocator?
 };
 
 pub const Results = struct {
-    time_elapsed_ns: i96,
-    allocations: usize,
+    /// Record total time for all benchmark runs to finish
+    total_time_elapsed_ns: i96,
+    /// Meter for how many allocations made
+    allocations: ?Meter(usize),
+    /// Meter for how long each run took
     elapsed_time_meter: Meter(i96),
+
+    pub fn deinit(self: *Results, runner: Runner) void {
+        if (self.allocations) |*a| a.data_points.deinit(runner.internal_allocator);
+        self.elapsed_time_meter.data_points.deinit(runner.internal_allocator);
+        self.* = undefined;
+    }
 };
 
 const MeteredAllocator = struct {
@@ -121,6 +213,28 @@ pub fn Meter(comptime T: type) type {
             }
             return total / @as(f64, @floatFromInt(self.data_points.items.len));
         }
+
+        /// Calculate the standard deviation of the data points
+        pub fn stdDev(self: MeterSelf) error{CannotBeCalculated}!f64 {
+            const mean: f64 = try self.avg();
+            const sum_of_squares: f64 = 0;
+            for (self.data_points.items) |data| {
+                const diff: f64 = @as(f64, switch (@typeInfo(T)) {
+                    .float => @floatCast(data),
+                    .int => @floatFromInt(data),
+                    else => comptime unreachable,
+                }) - mean;
+                sum_of_squares += std.math.pow(f64, diff, 2);
+            }
+            const variance: f64 = sum_of_squares / @as(f64, @floatFromInt(self.data_points.items.len));
+            return std.math.sqrt(variance);
+        }
+
+        /// Calculate the standard error
+        pub fn stdErr(self: MeterSelf) error{CannotBeCalculated}!f64 {
+            const std_dev: f64 = try self.stdDev();
+            return std_dev / std.math.sqrt(self.data_points.items.len);
+        }
     };
 }
 
@@ -153,15 +267,20 @@ test "Meter median/avg - even data points" {
 test "Meter(f128)" {
     var buffer: [4]f128 = undefined;
     var meter: Meter(f128) = .init(&buffer, .no_overflow, .single_threaded);
-    const data_points: [4]f128 = .{ 3.00, 6.00, 9.00, 2.00 };
-    for (data_points) |data| try testing.expect(meter.record(data));
+    for ([_]f128{ 3.00, 6.00, 9.00, 2.00 }) |data| try testing.expect(meter.record(data));
     try testing.expectEqual(5.0, try meter.avg());
+}
+
+comptime {
+    _ = Runner;
 }
 
 const std = @import("std");
 const root = @import("root.zig");
+const meta = @import("meta.zig");
 const mem = std.mem;
 const testing = std.testing;
 const Io = std.Io;
 const Allocator = mem.Allocator;
 const ArrayList = std.ArrayList;
+const SafeAllocator = std.heap.SafeAllocator;
