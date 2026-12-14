@@ -284,8 +284,10 @@ pub fn Region(alignment: Alignment) type {
                             @atomicStore(*RegionSelf, &f.hint, r, .release);
                         },
                         .compact_limited => |*c| if (@backingInt(incremented) > c.lookback) {
-                            // hint index is max(0, len- lookback), so each extension advanced it by one
-                            @atomicStore(*RegionSelf, &c.hint, c.hint.nextRegion().?, .release);
+                            if (c.hint.nextRegion()) |next| {
+                                // hint index is max(0, len- lookback), so each extension advanced it by one
+                                @atomicStore(*RegionSelf, &c.hint, next, .release);
+                            }
                         }
                     }
                 },

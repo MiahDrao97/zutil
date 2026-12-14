@@ -7,9 +7,17 @@ pub const Runner = struct {
     /// Used internally by the runner
     internal_allocator: Allocator,
 
-    const log = std.log.scoped(.@"benchmark.Runner");
+    const log = if (builtin.is_test) struct {
+        var null_writer: Io.Writer.Discarding = .init(&.{});
 
-    pub const Error = error{ CannotComplete, MemoryLeak } || Allocator.Error;
+        fn err(comptime msg: []const u8, args: anytype) void {
+            if (testing.log_level == .debug) {
+                std.debug.print("benchmark.Runner [err]: " ++ msg ++ "\n", args);
+            }
+        }
+    } else std.log.scoped(.@"benchmark.Runner");
+
+    pub const Error = error{ CouldNotComplete, MemoryLeak } || Allocator.Error;
 
     /// Initialize a runner, configuring whether or not it should track allocations.
     /// If you wish to track allocations, make sure to use the result of `trackedAllocator()` for the benchmark's `Allocator` argument, if one exists.
@@ -34,7 +42,7 @@ pub const Runner = struct {
     /// Run a benchmark, configuring how often to run it.
     /// If a benchmark function returns an error, we will halt.
     /// `testFn` must coerce to `TError!void`, where `TError` is any error set.
-    pub fn run(self: Runner, io: Io, opts: Opts, testFn: anytype, args: std.meta.ArgsTuple(@TypeOf(testFn))) Error!Results {
+    pub fn run(self: *Runner, io: Io, opts: Opts, testFn: anytype, args: std.meta.ArgsTuple(@TypeOf(testFn))) Error!Results {
         const time_meter_buf: []i96 = try self.internal_allocator.alloc(i96, opts.runs);
         errdefer self.internal_allocator.free(time_meter_buf);
 
@@ -52,40 +60,75 @@ pub const Runner = struct {
         const start_time: Io.Timestamp = .now(io, .real);
         for (0..opts.runs) |i| {
             const run_start_time: Io.Timestamp = .now(io, .real);
-            const run_result: meta.ErrorComponent(testFn)!void = @call(.auto, testFn, args);
+            const run_result: meta.ErrorComponent(@TypeOf(testFn))!void = @call(.auto, testFn, args);
             run_result catch |err| {
-                if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                if (comptime !builtin.is_test) if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
                 log.err("Encountered error on benchmark run {d}: {t}", .{ i, err });
-                return error.CannotComplete;
+                return error.CouldNotComplete;
             };
 
             // cleanup
-            const run_end_time: Io.Timestamp = run_start_time.untilNow(io, .real);
+            const run_end_time: Io.Duration = run_start_time.untilNow(io, .real);
             std.debug.assert(results.elapsed_time_meter.record(run_end_time.nanoseconds));
             if (self.tracked_allocator) |*safe_allocator| {
                 if (results.allocations) |*tracked_allocations| {
                     std.debug.assert(tracked_allocations.record(safe_allocator.allocs_entry_count));
                 }
                 const safe_allocator_opts: SafeAllocator.Options = .{
-                    .stack_trace_size = safe_allocator.stack_trace_size,
+                    .stack_trace_frames = safe_allocator.stack_trace_size -| 1,
                     .check_write_after_free = safe_allocator.check_write_after_free,
                     .canary = safe_allocator.canary,
                     .bucket_size_log2 = safe_allocator.bucket_size_log2,
                     .block_size_log2 = safe_allocator.block_size_log2,
                 };
-                const leaked: usize = safe_allocator.deinit();
+                // we always have to reset this, even if it leaks (fails assertions in SafeAllocator otherwise)
+                defer safe_allocator.* = .init(self.internal_allocator, safe_allocator_opts);
+                const leaked: usize = safe_allocator.deinitLog(comptime !builtin.is_test);
                 if (leaked > 0) {
                     log.err("Benchmark run {d} leaked {d} allocations.", .{ i, leaked });
                     return error.MemoryLeak;
                 }
-                safe_allocator.* = .init(self.internal_allocator, safe_allocator_opts);
             }
         }
         results.total_time_elapsed_ns = start_time.untilNow(io, .real).nanoseconds;
-        if (self.tracked_allocator) |safe_allocator| {
-            results = safe_allocator.allocs_entry_count;
-        }
         return results;
+    }
+
+    test run {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+
+        var runner: Runner = .init(arena.allocator(), .{ .track_allocations = .{} });
+        // failed case
+        {
+            try testing.expectError(error.CouldNotComplete, runner.run(testing.io, .{}, struct {
+                fn runTest() error{Failure}!void {
+                    return error.Failure;
+                }
+            }.runTest, .{}));
+        }
+        // leak case
+        {
+            try testing.expectError(error.MemoryLeak, runner.run(testing.io, .{}, struct {
+                fn runTest(gpa: Allocator) Allocator.Error!void {
+                    _ = try gpa.alloc(u8, 100);
+                    // oops, it leaked
+                }
+            }.runTest, .{runner.trackedAllocator()}));
+        }
+        // success
+        {
+            var result: Results = try runner.run(testing.io, .{ .runs = 20 }, struct {
+                fn runTest(gpa: Allocator) Allocator.Error!void {
+                    const memory: []u8 = try gpa.alloc(u8, 100);
+                    gpa.free(memory);
+                }
+            }.runTest, .{runner.trackedAllocator()});
+            defer result.deinit(runner);
+
+            try testing.expectEqual(20, result.elapsed_time_meter.data_points.items.len);
+            try testing.expectEqual(20, result.allocations.?.data_points.items.len);
+        }
     }
 };
 
@@ -276,6 +319,7 @@ comptime {
 }
 
 const std = @import("std");
+const builtin = @import("builtin");
 const root = @import("root.zig");
 const meta = @import("meta.zig");
 const mem = std.mem;
