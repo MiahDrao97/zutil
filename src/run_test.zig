@@ -97,7 +97,7 @@ const MyEnum = enum { cake, watermelon, pickles, benchmark };
 
 const std = @import("std");
 const zutil = @import("zutil");
-const region_allocator = @import("region_allocator.zig");
+const region_allocator = zutil.region_allocator;
 const benchmark = zutil.benchmark;
 const Io = std.Io;
 const Arg = zutil.cli.Arg;

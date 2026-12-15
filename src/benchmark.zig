@@ -49,6 +49,8 @@ pub const Runner = struct {
         testFn: anytype,
         args: std.meta.ArgsTuple(@TypeOf(testFn)),
     ) Error!Results {
+        std.debug.assert(opts.runs > 0);
+
         const time_meter_buf: []i96 = try self.internal_allocator.alloc(i96, opts.runs);
         errdefer self.internal_allocator.free(time_meter_buf);
 
@@ -63,9 +65,9 @@ pub const Runner = struct {
             .allocations = if (allocations_meter_buf) |buf| .init(buf, .no_overflow, .single_threaded) else null,
             .elapsed_time_meter = .init(time_meter_buf, .no_overflow, .single_threaded),
         };
-        const start_time: Io.Timestamp = .now(io, .real);
+        const start_time: Io.Timestamp = .now(io, .awake);
         for (0..opts.runs) |i| {
-            const run_start_time: Io.Timestamp = .now(io, .real);
+            const run_start_time: Io.Timestamp = .now(io, .awake);
             const run_result: meta.ErrorComponent(@TypeOf(testFn))!void = @call(.auto, testFn, args);
             run_result catch |err| {
                 if (comptime !builtin.is_test) if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
@@ -74,8 +76,13 @@ pub const Runner = struct {
             };
 
             // cleanup
-            const run_end_time: Io.Duration = run_start_time.untilNow(io, .real);
+            const run_end_time: Io.Duration = run_start_time.untilNow(io, .awake);
             std.debug.assert(results.elapsed_time_meter.record(run_end_time.nanoseconds));
+
+            // FIXME : The tracked allocator pollutes the timings.
+            // Timing wraps the benchmark function, so if it uses trackedAllocator(), every allocation pays for SafeAllocator's canaries and stack traces.
+            // You'd be benchmarking the checker.
+            // Use a counting wrapper (your MeteredAllocator stub) for timed runs and SafeAllocator in a separate correctness pass.
             if (self.tracked_allocator) |*safe_allocator| {
                 if (results.allocations) |*tracked_allocations| {
                     std.debug.assert(tracked_allocations.record(safe_allocator.allocs_entry_count));
@@ -96,7 +103,7 @@ pub const Runner = struct {
                 }
             }
         }
-        results.total_time_elapsed_ns = start_time.untilNow(io, .real).nanoseconds;
+        results.total_time_elapsed_ns = start_time.untilNow(io, .awake).nanoseconds;
         return results;
     }
 
@@ -130,7 +137,7 @@ pub const Runner = struct {
                     gpa.free(memory);
                 }
             }.runTest, .{runner.trackedAllocator()});
-            defer result.deinit(runner);
+            defer result.deinit(&runner);
 
             try testing.expectEqual(20, result.elapsed_time_meter.data_points.items.len);
             try testing.expectEqual(20, result.allocations.?.data_points.items.len);
@@ -141,6 +148,9 @@ pub const Runner = struct {
 /// Configure benchmarking
 pub const Opts = struct {
     runs: u32 = 1000,
+    // FIXME : Timer granularity =>
+    // A single timed call of a few allocations is comparable to the clock read cost (tens of ns).
+    // An ops_per_run batch, divided out afterward, fixes that, and a warmup_runs option helps too.
 };
 
 pub const Results = struct {
@@ -153,7 +163,7 @@ pub const Results = struct {
 
     // TODO : dump
 
-    pub fn deinit(self: *Results, runner: Runner) void {
+    pub fn deinit(self: *Results, runner: *const Runner) void {
         if (self.allocations) |*a| a.data_points.deinit(runner.internal_allocator);
         self.elapsed_time_meter.data_points.deinit(runner.internal_allocator);
         self.* = undefined;
@@ -179,7 +189,7 @@ pub const MeterOverflowBehavior = enum {
 pub fn Meter(comptime T: type) type {
     switch (@typeInfo(T)) {
         .float, .int => {},
-        else => @compileError("T must be a numeric type, found `" ++ T ++ "`"),
+        else => @compileError("T must be a numeric type, found `" ++ @typeName(T) ++ "`"),
     }
     return struct {
         data_points: ArrayList(T),
@@ -234,30 +244,28 @@ pub fn Meter(comptime T: type) type {
         /// The reason we do not simply sort the data points is because its order preserves the historical arrival of values.
         /// This is important to prevent bias when overwriting is allowed.
         /// However, the data is cleaned up in this function, so there is nothing for the caller to free.
+        /// In the event of an even number of data points, we'll take the lower median.
         pub fn median(
             self: *const MeterSelf,
             gpa: Allocator,
             context: anytype,
             comptime lessThanFn: fn (@TypeOf(context), a: T, b: T) bool,
         ) Allocator.Error!T {
+            if (self.data_points.items.len < 1) {
+                return 0;
+            }
             const copy: []T = try gpa.dupe(T, self.data_points.items);
             defer gpa.free(copy);
             mem.sortUnstable(T, copy, context, lessThanFn);
-            const median_idx: usize = @divCeil(self.data_points.items.len, 2) -| 1;
-            return self.data_points.items[median_idx];
+            const median_idx: usize = @divCeil(copy.len, 2) -| 1;
+            return copy[median_idx];
         }
 
         pub fn sum(self: *const MeterSelf) error{CannotBeCalculated}!f64 {
             var total: f64 = 0;
-            for (self.data_points.items) |data| {
-                total += @as(f64, switch (@typeInfo(T)) {
-                    .float => @floatCast(data),
-                    .int => @floatFromInt(data),
-                    else => comptime unreachable,
-                });
-                if (total != 0.0 and !std.math.isNormal(total)) {
-                    return error.CannotBeCalculated;
-                }
+            for (self.data_points.items) |data| total += f64Convert(data);
+            if (std.math.isNan(total)) {
+                return error.CannotBeCalculated;
             }
             return total;
         }
@@ -276,19 +284,15 @@ pub fn Meter(comptime T: type) type {
         }
 
         pub fn stdDevFromAvg(self: *const MeterSelf, mean: f64) error{CannotBeCalculated}!f64 {
-            const sum_of_squares: f64 = 0;
+            var sum_of_squares: f64 = 0;
             for (self.data_points.items) |data| {
-                const diff: f64 = @as(f64, switch (@typeInfo(T)) {
-                    .float => @floatCast(data),
-                    .int => @floatFromInt(data),
-                    else => comptime unreachable,
-                }) - mean;
-                sum_of_squares += std.math.pow(f64, diff, 2);
-                if (sum_of_squares != 0.0 and !std.math.isNormal(sum_of_squares)) {
-                    return error.CannotBeCalculated;
-                }
+                const diff: f64 = f64Convert(data) - mean;
+                sum_of_squares += diff * diff;
             }
-            const variance: f64 = sum_of_squares / @as(f64, @floatFromInt(self.data_points.items.len));
+            if (std.math.isNan(sum_of_squares)) {
+                return error.CannotBeCalculated;
+            }
+            const variance: f64 = sum_of_squares / @as(f64, @floatFromInt(self.data_points.items.len -| 1));
             return std.math.sqrt(variance);
         }
 
@@ -299,7 +303,15 @@ pub fn Meter(comptime T: type) type {
         }
 
         pub fn stdErrFromStdDev(self: *const MeterSelf, std_dev: f64) f64 {
-            return std_dev / std.math.sqrt(self.data_points.items.len);
+            return std_dev / std.math.sqrt(@as(f64, @floatFromInt(self.data_points.items.len)));
+        }
+
+        fn f64Convert(x: T) f64 {
+            return switch (@typeInfo(T)) {
+                .float => @floatCast(x),
+                .int => @floatFromInt(x),
+                else => comptime unreachable,
+            };
         }
     };
 }
@@ -309,12 +321,7 @@ test "Meter median/avg - odd data points" {
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     var data_point: u8 = 1;
     while (meter.record(data_point)) data_point += 1;
-    const ctx: struct {
-        fn lessThan(_: @This(), a: u8, b: u8) bool {
-            return a < b;
-        }
-    } = .{};
-    try testing.expectEqual(2, try meter.median(testing.allocator, ctx, @TypeOf(ctx).lessThan));
+    try testing.expectEqual(2, try meter.median(testing.allocator, {}, std.sort.asc(u8)));
     try testing.expectEqual(2.0, try meter.avg());
 }
 test "Meter median/avg - even data points" {
@@ -322,12 +329,7 @@ test "Meter median/avg - even data points" {
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     var data_point: u8 = 1;
     while (meter.record(data_point)) data_point += 1;
-    const ctx: struct {
-        fn lessThan(_: @This(), a: u8, b: u8) bool {
-            return a < b;
-        }
-    } = .{};
-    try testing.expectEqual(2, try meter.median(testing.allocator, ctx, @TypeOf(ctx).lessThan));
+    try testing.expectEqual(2, try meter.median(testing.allocator, {}, std.sort.asc(u8)));
     try testing.expectEqual(2.5, try meter.avg());
 }
 test "Meter(f128)" {
@@ -335,6 +337,20 @@ test "Meter(f128)" {
     var meter: Meter(f128) = .init(&buffer, .no_overflow, .single_threaded);
     for ([_]f128{ 3.00, 6.00, 9.00, 2.00 }) |data| try testing.expect(meter.record(data));
     try testing.expectEqual(5.0, try meter.avg());
+}
+test "Meter stdDev" {
+    var buffer: [8]u32 = undefined;
+    var meter: Meter(u32) = .init(&buffer, .no_overflow, .single_threaded);
+    const data: [8]u32 = .{ 2, 4, 4, 4, 5, 5, 7, 9 };
+    for (data) |d| try testing.expect(meter.record(d));
+    try testing.expectEqual(2.138, @round(try meter.stdDev() * 1000.0) / 1000.0);
+}
+test "Meter stdErr" {
+    var buffer: [8]u32 = undefined;
+    var meter: Meter(u32) = .init(&buffer, .no_overflow, .single_threaded);
+    const data: [8]u32 = .{ 2, 4, 4, 4, 5, 5, 7, 9 };
+    for (data) |d| try testing.expect(meter.record(d));
+    try testing.expectEqual(0.756, @round(try meter.stdErr() * 1000.0) / 1000.0);
 }
 
 comptime {
