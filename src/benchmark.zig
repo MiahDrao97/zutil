@@ -42,7 +42,13 @@ pub const Runner = struct {
     /// Run a benchmark, configuring how often to run it.
     /// If a benchmark function returns an error, we will halt.
     /// `testFn` must coerce to `TError!void`, where `TError` is any error set.
-    pub fn run(self: *Runner, io: Io, opts: Opts, testFn: anytype, args: std.meta.ArgsTuple(@TypeOf(testFn))) Error!Results {
+    pub fn run(
+        self: *Runner,
+        io: Io,
+        opts: Opts,
+        testFn: anytype,
+        args: std.meta.ArgsTuple(@TypeOf(testFn)),
+    ) Error!Results {
         const time_meter_buf: []i96 = try self.internal_allocator.alloc(i96, opts.runs);
         errdefer self.internal_allocator.free(time_meter_buf);
 
@@ -145,6 +151,8 @@ pub const Results = struct {
     /// Meter for how long each run took
     elapsed_time_meter: Meter(i96),
 
+    // TODO : dump
+
     pub fn deinit(self: *Results, runner: Runner) void {
         if (self.allocations) |*a| a.data_points.deinit(runner.internal_allocator);
         self.elapsed_time_meter.data_points.deinit(runner.internal_allocator);
@@ -227,7 +235,7 @@ pub fn Meter(comptime T: type) type {
         /// This is important to prevent bias when overwriting is allowed.
         /// However, the data is cleaned up in this function, so there is nothing for the caller to free.
         pub fn median(
-            self: MeterSelf,
+            self: *const MeterSelf,
             gpa: Allocator,
             context: anytype,
             comptime lessThanFn: fn (@TypeOf(context), a: T, b: T) bool,
@@ -239,10 +247,7 @@ pub fn Meter(comptime T: type) type {
             return self.data_points.items[median_idx];
         }
 
-        /// Will attempt to calculate an average.
-        /// If the running sum becomes NaN, (-/+) infinity, or SNaN, will return `error.CannotBeCalculated`.
-        /// Since we're calculating the average with such a large floating-point number, this should be unlikely.
-        pub fn avg(self: MeterSelf) error{CannotBeCalculated}!f64 {
+        pub fn sum(self: *const MeterSelf) error{CannotBeCalculated}!f64 {
             var total: f64 = 0;
             for (self.data_points.items) |data| {
                 total += @as(f64, switch (@typeInfo(T)) {
@@ -254,12 +259,23 @@ pub fn Meter(comptime T: type) type {
                     return error.CannotBeCalculated;
                 }
             }
-            return total / @as(f64, @floatFromInt(self.data_points.items.len));
+            return total;
+        }
+
+        /// Will attempt to calculate an average.
+        /// If the running sum becomes NaN, (-/+) infinity, or SNaN, will return `error.CannotBeCalculated`.
+        /// Since we're calculating the average with such a large floating-point number, this should be unlikely.
+        pub fn avg(self: *const MeterSelf) error{CannotBeCalculated}!f64 {
+            return try self.sum() / @as(f64, @floatFromInt(self.data_points.items.len));
         }
 
         /// Calculate the standard deviation of the data points
-        pub fn stdDev(self: MeterSelf) error{CannotBeCalculated}!f64 {
+        pub fn stdDev(self: *const MeterSelf) error{CannotBeCalculated}!f64 {
             const mean: f64 = try self.avg();
+            return try self.stdDevFromAvg(mean);
+        }
+
+        pub fn stdDevFromAvg(self: *const MeterSelf, mean: f64) error{CannotBeCalculated}!f64 {
             const sum_of_squares: f64 = 0;
             for (self.data_points.items) |data| {
                 const diff: f64 = @as(f64, switch (@typeInfo(T)) {
@@ -268,14 +284,21 @@ pub fn Meter(comptime T: type) type {
                     else => comptime unreachable,
                 }) - mean;
                 sum_of_squares += std.math.pow(f64, diff, 2);
+                if (sum_of_squares != 0.0 and !std.math.isNormal(sum_of_squares)) {
+                    return error.CannotBeCalculated;
+                }
             }
             const variance: f64 = sum_of_squares / @as(f64, @floatFromInt(self.data_points.items.len));
             return std.math.sqrt(variance);
         }
 
         /// Calculate the standard error
-        pub fn stdErr(self: MeterSelf) error{CannotBeCalculated}!f64 {
+        pub fn stdErr(self: *const MeterSelf) error{CannotBeCalculated}!f64 {
             const std_dev: f64 = try self.stdDev();
+            return self.stdErrFromStdDev(std_dev);
+        }
+
+        pub fn stdErrFromStdDev(self: *const MeterSelf, std_dev: f64) f64 {
             return std_dev / std.math.sqrt(self.data_points.items.len);
         }
     };

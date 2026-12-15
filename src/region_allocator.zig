@@ -561,7 +561,7 @@ pub fn Region(alignment: Alignment) type {
         const StrategyConfiguration = union(MemoryPackingStrategy) {
             /// Pointer to the tail of the chain; once the chain extends, new allocations always go to the tail
             last_region: *Region(alignment),
-            /// Once a region's free space falls below a threshold, it is no longer eligible for new allocations
+            /// Once a region's free space falls below this threshold, it is no longer eligible for new allocations
             first_open: FirstOpenStrategy,
             /// compact => start at the head and find the next hole (always a O(n) scan, but this strategy is ideal for larger regions where chaining almost never happens)
             compact,
@@ -629,7 +629,7 @@ pub const RegionOpts = struct {
     pub const PackingStrategyConfiguration = union(MemoryPackingStrategy) {
         /// Always allocates in the last region, resulting in O(1) time but potentially more wasted space
         last_region,
-        /// Once a region's free space falls below a threshold, it is no longer eligible for new allocations
+        /// Once a region's free space falls below this threshold, it is no longer eligible for new allocations
         first_open: u32,
         /// Will begin at the head and iterate through each region to see if we can fill the space with an allocation, resulting in O(n) operations
         compact,

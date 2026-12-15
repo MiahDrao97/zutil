@@ -29,39 +29,32 @@ pub const Uuid = extern struct {
             self: Formatter,
             writer: *Io.Writer,
         ) Io.Writer.Error!void {
-            switch (self.opts.seperator) {
-                .none => switch (self.opts.casing) {
-                    .lower => try writer.print("{x}", .{self.uuid.bytes}),
-                    .upper => try writer.print("{X}", .{self.uuid.bytes}),
-                },
-                // 8-4-4-4-12 format, or whichever separator
-                else => |x| {
-                    const char: u8 = x.char().?;
-                    switch (self.opts.casing) {
-                        .lower => try writer.print("{x}{c}{x}{c}{x}{c}{x}{c}{x}", .{
-                            self.uuid.bytes[0..4],
-                            char,
-                            self.uuid.bytes[4..][0..2],
-                            char,
-                            self.uuid.bytes[6..][0..2],
-                            char,
-                            self.uuid.bytes[8..][0..2],
-                            char,
-                            self.uuid.bytes[10..],
-                        }),
-                        .upper => try writer.print("{X}{c}{X}{c}{X}{c}{X}{c}{X}", .{
-                            self.uuid.bytes[0..4],
-                            char,
-                            self.uuid.bytes[4..][0..2],
-                            char,
-                            self.uuid.bytes[6..][0..2],
-                            char,
-                            self.uuid.bytes[8..][0..2],
-                            char,
-                            self.uuid.bytes[10..],
-                        }),
-                    }
-                },
+            if (self.opts.seperator.char()) |char| switch (self.opts.casing) {
+                .lower => try writer.print("{x}{c}{x}{c}{x}{c}{x}{c}{x}", .{
+                    self.uuid.bytes[0..4],
+                    char,
+                    self.uuid.bytes[4..][0..2],
+                    char,
+                    self.uuid.bytes[6..][0..2],
+                    char,
+                    self.uuid.bytes[8..][0..2],
+                    char,
+                    self.uuid.bytes[10..],
+                }),
+                .upper => try writer.print("{X}{c}{X}{c}{X}{c}{X}{c}{X}", .{
+                    self.uuid.bytes[0..4],
+                    char,
+                    self.uuid.bytes[4..][0..2],
+                    char,
+                    self.uuid.bytes[6..][0..2],
+                    char,
+                    self.uuid.bytes[8..][0..2],
+                    char,
+                    self.uuid.bytes[10..],
+                }),
+            } else switch (self.opts.casing) {
+                .lower => try writer.print("{x}", .{self.uuid.bytes}),
+                .upper => try writer.print("{X}", .{self.uuid.bytes}),
             }
         }
     };
