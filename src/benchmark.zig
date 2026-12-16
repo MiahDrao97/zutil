@@ -76,20 +76,21 @@ pub const Runner = struct {
         testFn: anytype,
         args: std.meta.ArgsTuple(@TypeOf(testFn)),
     ) Error!Results {
-        std.debug.assert(opts.runs > 0);
+        std.debug.assert(opts.run_batches > 0);
+        std.debug.assert(opts.runs_per_batch > 0);
 
-        const time_meter_buf: []i96 = try self.internal_allocator.alloc(i96, opts.runs);
+        const time_meter_buf: []i96 = try self.internal_allocator.alloc(i96, opts.run_batches);
         errdefer self.internal_allocator.free(time_meter_buf);
 
         const allocations_meter_buf: ?[]usize = switch (self.tracked_allocator) {
             .no_allocation_tracking => null,
-            else => try self.internal_allocator.alloc(usize, opts.runs)
+            else => try self.internal_allocator.alloc(usize, opts.run_batches),
         };
         errdefer if (allocations_meter_buf) |buf| self.internal_allocator.free(buf);
 
         const allocated_bytes_meter_buf: ?[]usize = switch (self.tracked_allocator) {
-            .no_allocation_tracking => null,
-            else => try self.internal_allocator.alloc(usize, opts.runs)
+            .metered_allocator => try self.internal_allocator.alloc(usize, opts.run_batches),
+            else => null,
         };
         errdefer if (allocated_bytes_meter_buf) |buf| self.internal_allocator.free(buf);
 
@@ -108,36 +109,43 @@ pub const Runner = struct {
                 log.err("Encountered error on benchmark warmup run {d}: {t}", .{ i, err });
                 return error.CouldNotComplete;
             };
-            try self.cleanup(null);
+            // don't record warmups
+            try self.cleanup(null, null);
         }
 
         // now the real runs...
         const start_time: Io.Timestamp = .now(io, .awake);
-        for (0..opts.runs) |i| {
+        for (0..opts.run_batches) |i| {
             const run_start_time: Io.Timestamp = .now(io, .awake);
-            const run_result: meta.ErrorComponent(@TypeOf(testFn))!void = @call(.auto, testFn, args);
-            run_result catch |err| {
-                if (test_output) if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
-                log.err("Encountered error on benchmark run {d}: {t}", .{ i, err });
-                return error.CouldNotComplete;
-            };
+            var running_allocs_entry_count: usize = 0;
+            var running_allocation_bytes: usize = 0;
+            for (0..opts.runs_per_batch) |j| {
+                const run_result: meta.ErrorComponent(@TypeOf(testFn))!void = @call(.auto, testFn, args);
+                run_result catch |err| {
+                    if (test_output) if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                    log.err("Encountered error on benchmark batch {d}, run {d}: {t}", .{ i, j, err });
+                    return error.CouldNotComplete;
+                };
+                try self.cleanup(&running_allocs_entry_count, &running_allocation_bytes);
+            }
 
-            // cleanup
+            // record average time, allocation count, and allocated bytes from the batch
             const run_end_time: Io.Duration = run_start_time.untilNow(io, .awake);
-            std.debug.assert(results.elapsed_time_meter.record(run_end_time.nanoseconds));
-            try self.cleanup(&results);
+            std.debug.assert(
+                results.elapsed_time_meter.record(@divTrunc(run_end_time.nanoseconds, opts.runs_per_batch)),
+            );
+            if (results.allocations) |*meter| std.debug.assert(meter.record(@divTrunc(running_allocs_entry_count, opts.runs_per_batch)));
+            if (results.allocated_bytes) |*meter| std.debug.assert(meter.record(@divTrunc(running_allocation_bytes, opts.runs_per_batch)));
         }
         results.total_time_elapsed_ns = start_time.untilNow(io, .awake).nanoseconds;
         return results;
     }
 
     /// Run after each run and warmup run, but those shouldn't be recorded (hence the optional results)
-    fn cleanup(self: *Runner, results: ?*Results) error{MemoryLeak}!void {
+    fn cleanup(self: *Runner, out_allocs_entry_count: ?*usize, out_allocation_bytes: ?*usize) error{MemoryLeak}!void {
         switch (self.tracked_allocator) {
             .safe_allocator => |*safe_allocator| {
-                if (results) |r| if (r.allocations) |*tracked_allocations| {
-                    std.debug.assert(tracked_allocations.record(safe_allocator.allocs_entry_count));
-                };
+                if (out_allocs_entry_count) |out| out.* += safe_allocator.allocs_entry_count;
                 const safe_allocator_opts: SafeAllocator.Options = .{
                     .stack_trace_frames = safe_allocator.stack_trace_size -| 1,
                     .check_write_after_free = safe_allocator.check_write_after_free,
@@ -154,14 +162,8 @@ pub const Runner = struct {
                 }
             },
             .metered_allocator => |*metered_allocator| {
-                if (results) |r| {
-                    if (r.allocations) |*tracked_allocations| {
-                        std.debug.assert(tracked_allocations.record(metered_allocator.allocs_entry_count));
-                    }
-                    if (r.allocated_bytes) |*tracked_bytes| {
-                        std.debug.assert(tracked_bytes.record(metered_allocator.total_allocated_bytes));
-                    }
-                }
+                if (out_allocs_entry_count) |out| out.* += metered_allocator.allocs_entry_count;
+                if (out_allocation_bytes) |out| out.* += metered_allocator.total_allocated_bytes;
                 metered_allocator.reset();
             },
             else => {},
@@ -195,7 +197,7 @@ pub const Runner = struct {
         }
         // success
         {
-            var result: Results = try runner.run(testing.io, .{ .runs = 20 }, struct {
+            var result: Results = try runner.run(testing.io, .{ .run_batches = 20 }, struct {
                 fn runTest(gpa: Allocator) Allocator.Error!void {
                     const memory: []u8 = try gpa.alloc(u8, 100);
                     gpa.free(memory);
@@ -211,11 +213,12 @@ pub const Runner = struct {
 
 /// Configure benchmarking
 pub const Opts = struct {
-    runs: u32 = 1000,
+    /// Number of measured run batches
+    run_batches: u32 = 1000,
+    /// Number of warmup runs (not recorded, but it gets the CPU optimized for ideal measuring)
     warmup_runs: u32 = 50,
-    // FIXME : Timer granularity =>
-    // A single timed call of a few allocations is comparable to the clock read cost (tens of ns).
-    // An ops_per_run batch, divided out afterward, fixes that, and a warmup_runs option helps too.
+    /// To reduce the noise caused by checking the clocks, we'll perform several runs in a batch and determine a more accurate time by dividing the total time by batch size.
+    runs_per_batch: u32 = 1,
 };
 
 pub const Results = struct {
@@ -369,18 +372,13 @@ pub fn Meter(comptime T: type) type {
         /// This is important to prevent bias when overwriting is allowed.
         /// However, the data is cleaned up in this function, so there is nothing for the caller to free.
         /// In the event of an even number of data points, we'll take the lower median.
-        pub fn median(
-            self: *const MeterSelf,
-            gpa: Allocator,
-            context: anytype,
-            comptime lessThanFn: fn (@TypeOf(context), a: T, b: T) bool,
-        ) Allocator.Error!T {
+        pub fn median(self: *const MeterSelf, gpa: Allocator) Allocator.Error!T {
             if (self.data_points.items.len < 1) {
                 return 0;
             }
             const copy: []T = try gpa.dupe(T, self.data_points.items);
             defer gpa.free(copy);
-            mem.sortUnstable(T, copy, context, lessThanFn);
+            mem.sortUnstable(T, copy, {}, std.sort.asc(T));
             const median_idx: usize = @divCeil(copy.len, 2) -| 1;
             return copy[median_idx];
         }
@@ -445,7 +443,7 @@ test "Meter median/avg - odd data points" {
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     var data_point: u8 = 1;
     while (meter.record(data_point)) data_point += 1;
-    try testing.expectEqual(2, try meter.median(testing.allocator, {}, std.sort.asc(u8)));
+    try testing.expectEqual(2, try meter.median(testing.allocator));
     try testing.expectEqual(2.0, try meter.avg());
 }
 test "Meter median/avg - even data points" {
@@ -453,13 +451,14 @@ test "Meter median/avg - even data points" {
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     var data_point: u8 = 1;
     while (meter.record(data_point)) data_point += 1;
-    try testing.expectEqual(2, try meter.median(testing.allocator, {}, std.sort.asc(u8)));
+    try testing.expectEqual(2, try meter.median(testing.allocator));
     try testing.expectEqual(2.5, try meter.avg());
 }
 test "Meter(f128)" {
     var buffer: [4]f128 = undefined;
     var meter: Meter(f128) = .init(&buffer, .no_overflow, .single_threaded);
-    for ([_]f128{ 3.00, 6.00, 9.00, 2.00 }) |data| try testing.expect(meter.record(data));
+    const data: [4]f128 = .{ 3.00, 6.00, 9.00, 2.00 };
+    for (data) |d| try testing.expect(meter.record(d));
     try testing.expectEqual(5.0, try meter.avg());
 }
 test "Meter stdDev" {
