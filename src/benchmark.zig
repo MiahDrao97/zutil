@@ -3,40 +3,67 @@
 /// Runs a benchmark
 pub const Runner = struct {
     /// Optionally can track allocations that occur during a run in the benchmark
-    tracked_allocator: ?SafeAllocator,
+    tracked_allocator: union(AllocationTrackingStrategy) {
+        /// Used primarily for correctness more than measurement
+        safe_allocator: SafeAllocator,
+        /// Use this to actually measure speed since it merely wraps the inner allocator and tracks allocation count/bytes
+        metered_allocator: MeteredAllocator,
+        /// No allocation tracking configured
+        no_allocation_tracking,
+    },
     /// Used internally by the runner
     internal_allocator: Allocator,
+
+    var test_output: bool = true;
 
     const log = if (builtin.is_test) struct {
         var null_writer: Io.Writer.Discarding = .init(&.{});
 
         fn err(comptime msg: []const u8, args: anytype) void {
-            if (testing.log_level == .debug) {
-                std.debug.print("benchmark.Runner [err]: " ++ msg ++ "\n", args);
+            switch (testing.log_level) {
+                .debug => std.debug.print("benchmark.Runner [err]: " ++ msg ++ "\n", args),
+                else => null_writer.writer.print(msg, args) catch {},
             }
         }
     } else std.log.scoped(.@"benchmark.Runner");
 
     pub const Error = error{ CouldNotComplete, MemoryLeak } || Allocator.Error;
 
+    const AllocationTrackingStrategy = enum {
+        safe_allocator,
+        metered_allocator,
+        no_allocation_tracking,
+    };
+
+    pub const ConfigureTrackAllocations = union(AllocationTrackingStrategy) {
+        /// Used primarily for correctness more than measurement
+        safe_allocator: SafeAllocator.Options,
+        /// Use this to actually measure speed since it merely wraps the inner allocator and tracks allocation count/bytes
+        metered_allocator,
+        /// No allocation tracking configured
+        no_allocation_tracking,
+    };
+
     /// Initialize a runner, configuring whether or not it should track allocations.
     /// If you wish to track allocations, make sure to use the result of `trackedAllocator()` for the benchmark's `Allocator` argument, if one exists.
-    pub fn init(
-        gpa: Allocator,
-        track_allocations: union(enum) { track_allocations: SafeAllocator.Options, no_allocation_tracking },
-    ) Runner {
+    pub fn init(gpa: Allocator, track_allocations: ConfigureTrackAllocations) Runner {
         return .{
             .internal_allocator = gpa,
             .tracked_allocator = switch (track_allocations) {
-                .track_allocations => |opts| .init(gpa, opts),
-                .no_allocation_tracking => null,
+                .safe_allocator => |opts| .{ .safe_allocator = .init(gpa, opts) },
+                .metered_allocator => .{ .metered_allocator = .init(gpa) },
+                .no_allocation_tracking => .no_allocation_tracking,
             },
         };
     }
 
-    /// Assumes `tracked_allocator` is not null.
+    /// Assumes `tracked_allocator` is not `no_allocation_tracking`.
     pub fn trackedAllocator(self: *Runner) Allocator {
-        return self.tracked_allocator.?.allocator();
+        return switch (self.tracked_allocator) {
+            .safe_allocator => |*s| s.allocator(),
+            .metered_allocator => |*m| m.allocator(),
+            .no_allocation_tracking => unreachable,
+        };
     }
 
     /// Run a benchmark, configuring how often to run it.
@@ -54,23 +81,43 @@ pub const Runner = struct {
         const time_meter_buf: []i96 = try self.internal_allocator.alloc(i96, opts.runs);
         errdefer self.internal_allocator.free(time_meter_buf);
 
-        const allocations_meter_buf: ?[]usize = if (self.tracked_allocator) |_|
-            try self.internal_allocator.alloc(usize, opts.runs)
-        else
-            null;
+        const allocations_meter_buf: ?[]usize = switch (self.tracked_allocator) {
+            .no_allocation_tracking => null,
+            else => try self.internal_allocator.alloc(usize, opts.runs)
+        };
         errdefer if (allocations_meter_buf) |buf| self.internal_allocator.free(buf);
+
+        const allocated_bytes_meter_buf: ?[]usize = switch (self.tracked_allocator) {
+            .no_allocation_tracking => null,
+            else => try self.internal_allocator.alloc(usize, opts.runs)
+        };
+        errdefer if (allocated_bytes_meter_buf) |buf| self.internal_allocator.free(buf);
 
         var results: Results = .{
             .total_time_elapsed_ns = 0,
             .allocations = if (allocations_meter_buf) |buf| .init(buf, .no_overflow, .single_threaded) else null,
+            .allocated_bytes = if (allocated_bytes_meter_buf) |buf| .init(buf, .no_overflow, .single_threaded) else null,
             .elapsed_time_meter = .init(time_meter_buf, .no_overflow, .single_threaded),
         };
+
+        // warm-up...
+        for (0..opts.warmup_runs) |i| {
+            const run_result: meta.ErrorComponent(@TypeOf(testFn))!void = @call(.auto, testFn, args);
+            run_result catch |err| {
+                if (test_output) if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                log.err("Encountered error on benchmark warmup run {d}: {t}", .{ i, err });
+                return error.CouldNotComplete;
+            };
+            try self.cleanup(null);
+        }
+
+        // now the real runs...
         const start_time: Io.Timestamp = .now(io, .awake);
         for (0..opts.runs) |i| {
             const run_start_time: Io.Timestamp = .now(io, .awake);
             const run_result: meta.ErrorComponent(@TypeOf(testFn))!void = @call(.auto, testFn, args);
             run_result catch |err| {
-                if (comptime !builtin.is_test) if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                if (test_output) if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
                 log.err("Encountered error on benchmark run {d}: {t}", .{ i, err });
                 return error.CouldNotComplete;
             };
@@ -78,15 +125,19 @@ pub const Runner = struct {
             // cleanup
             const run_end_time: Io.Duration = run_start_time.untilNow(io, .awake);
             std.debug.assert(results.elapsed_time_meter.record(run_end_time.nanoseconds));
+            try self.cleanup(&results);
+        }
+        results.total_time_elapsed_ns = start_time.untilNow(io, .awake).nanoseconds;
+        return results;
+    }
 
-            // FIXME : The tracked allocator pollutes the timings.
-            // Timing wraps the benchmark function, so if it uses trackedAllocator(), every allocation pays for SafeAllocator's canaries and stack traces.
-            // You'd be benchmarking the checker.
-            // Use a counting wrapper (your MeteredAllocator stub) for timed runs and SafeAllocator in a separate correctness pass.
-            if (self.tracked_allocator) |*safe_allocator| {
-                if (results.allocations) |*tracked_allocations| {
+    /// Run after each run and warmup run, but those shouldn't be recorded (hence the optional results)
+    fn cleanup(self: *Runner, results: ?*Results) error{MemoryLeak}!void {
+        switch (self.tracked_allocator) {
+            .safe_allocator => |*safe_allocator| {
+                if (results) |r| if (r.allocations) |*tracked_allocations| {
                     std.debug.assert(tracked_allocations.record(safe_allocator.allocs_entry_count));
-                }
+                };
                 const safe_allocator_opts: SafeAllocator.Options = .{
                     .stack_trace_frames = safe_allocator.stack_trace_size -| 1,
                     .check_write_after_free = safe_allocator.check_write_after_free,
@@ -96,22 +147,35 @@ pub const Runner = struct {
                 };
                 // we always have to reset this, even if it leaks (fails assertions in SafeAllocator otherwise)
                 defer safe_allocator.* = .init(self.internal_allocator, safe_allocator_opts);
-                const leaked: usize = safe_allocator.deinitLog(comptime !builtin.is_test);
+                const leaked: usize = safe_allocator.deinitLog(test_output);
                 if (leaked > 0) {
-                    log.err("Benchmark run {d} leaked {d} allocations.", .{ i, leaked });
+                    log.err("Leaked {d} allocations.", .{leaked});
                     return error.MemoryLeak;
                 }
-            }
+            },
+            .metered_allocator => |*metered_allocator| {
+                if (results) |r| {
+                    if (r.allocations) |*tracked_allocations| {
+                        std.debug.assert(tracked_allocations.record(metered_allocator.allocs_entry_count));
+                    }
+                    if (r.allocated_bytes) |*tracked_bytes| {
+                        std.debug.assert(tracked_bytes.record(metered_allocator.total_allocated_bytes));
+                    }
+                }
+                metered_allocator.reset();
+            },
+            else => {},
         }
-        results.total_time_elapsed_ns = start_time.untilNow(io, .awake).nanoseconds;
-        return results;
     }
 
     test run {
+        Runner.test_output = false;
+        defer Runner.test_output = true;
+
         var arena: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena.deinit();
 
-        var runner: Runner = .init(arena.allocator(), .{ .track_allocations = .{} });
+        var runner: Runner = .init(arena.allocator(), .{ .safe_allocator = .{} });
         // failed case
         {
             try testing.expectError(error.CouldNotComplete, runner.run(testing.io, .{}, struct {
@@ -148,6 +212,7 @@ pub const Runner = struct {
 /// Configure benchmarking
 pub const Opts = struct {
     runs: u32 = 1000,
+    warmup_runs: u32 = 50,
     // FIXME : Timer granularity =>
     // A single timed call of a few allocations is comparable to the clock read cost (tens of ns).
     // An ops_per_run batch, divided out afterward, fixes that, and a warmup_runs option helps too.
@@ -158,6 +223,8 @@ pub const Results = struct {
     total_time_elapsed_ns: i96,
     /// Meter for how many allocations made
     allocations: ?Meter(usize),
+    /// Meter for how many bytes have been allocated
+    allocated_bytes: ?Meter(usize),
     /// Meter for how long each run took
     elapsed_time_meter: Meter(i96),
 
@@ -165,14 +232,71 @@ pub const Results = struct {
 
     pub fn deinit(self: *Results, runner: *const Runner) void {
         if (self.allocations) |*a| a.data_points.deinit(runner.internal_allocator);
+        if (self.allocated_bytes) |*a| a.data_points.deinit(runner.internal_allocator);
         self.elapsed_time_meter.data_points.deinit(runner.internal_allocator);
         self.* = undefined;
     }
 };
 
-const MeteredAllocator = struct {
-    inner: Allocator,
-    allocations: usize,
+pub const MeteredAllocator = struct {
+    backing: Allocator,
+    allocs_entry_count: usize,
+    total_allocated_bytes: usize,
+
+    const vtable: Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    pub fn init(gpa: Allocator) MeteredAllocator {
+        return .{
+            .backing = gpa,
+            .allocs_entry_count = 0,
+            .total_allocated_bytes = 0,
+        };
+    }
+
+    pub fn allocator(self: *MeteredAllocator) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    pub fn reset(self: *MeteredAllocator) void {
+        self.allocs_entry_count = 0;
+        self.total_allocated_bytes = 0;
+    }
+
+    fn alloc(impl: *anyopaque, len: usize, alignment: Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *MeteredAllocator = @ptrCast(@alignCast(impl));
+        self.total_allocated_bytes += len;
+        self.allocs_entry_count += 1;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(impl: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *MeteredAllocator = @ptrCast(@alignCast(impl));
+        if (memory.len < new_len) {
+            self.total_allocated_bytes += new_len - memory.len;
+        }
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(impl: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *MeteredAllocator = @ptrCast(@alignCast(impl));
+        if (memory.len < new_len) {
+            self.total_allocated_bytes += new_len - memory.len;
+        }
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(impl: *anyopaque, memory: []u8, alignment: Alignment, ret_addr: usize) void {
+        const self: *MeteredAllocator = @ptrCast(@alignCast(impl));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
 };
 
 pub const MeterOverflowBehavior = enum {
@@ -365,5 +489,6 @@ const mem = std.mem;
 const testing = std.testing;
 const Io = std.Io;
 const Allocator = mem.Allocator;
+const Alignment = mem.Alignment;
 const ArrayList = std.ArrayList;
 const SafeAllocator = std.heap.SafeAllocator;
