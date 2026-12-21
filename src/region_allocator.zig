@@ -366,7 +366,7 @@ pub fn Region(alignment: Alignment) type {
                 (@intFromPtr(slice.ptr) + slice.len) <= (@intFromPtr(container.ptr) + container.len);
         }
 
-        fn isLastAllocation(self: *RegionSelf, buf: []u8, safety: union(root.Concurrency) { single_threaded, thread_safe: *u32 }) bool {
+        fn isLastAllocation(self: *RegionSelf, buf: []const u8, safety: union(root.Concurrency) { single_threaded, thread_safe: *u32 }) bool {
             const current_idx: u32 = switch (safety) {
                 .single_threaded => self.idx,
                 .thread_safe => |out_current_idx| atomic: {

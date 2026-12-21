@@ -365,6 +365,22 @@ pub fn Meter(comptime T: type) type {
 
         const MeterSelf = @This();
 
+        /// Stats acquired from sorting our data points
+        pub const SortedStats = struct {
+            /// Lowest value recorded
+            low: T,
+            /// Median value recorded
+            median: T,
+            /// Lowest value recorded
+            high: T,
+
+            pub const zero: SortedStats = .{
+                .low = 0,
+                .median = 0,
+                .high = 0,
+            };
+        };
+
         /// All meters are bounded for simplicity.
         /// It's the most convenient if they simply don't return OOM errors while recording data points
         /// We'll lean on pre-configured overflow behavior if we end up recording more data than we have room for.
@@ -403,20 +419,32 @@ pub fn Meter(comptime T: type) type {
             return true;
         }
 
-        /// Creates a copy of the items, sorts them, and returns the median.
+        /// Creates a copy of the items, sorts them, and returns the low, high, and median.
         /// The reason we do not simply sort the data points is because its order preserves the historical arrival of values.
-        /// This is important to prevent bias when overwriting is allowed.
-        /// However, the data is cleaned up in this function, so there is nothing for the caller to free.
-        /// In the event of an even number of data points, we'll take the lower median.
-        pub fn median(self: *const MeterSelf, gpa: Allocator) Allocator.Error!T {
+        /// The copied data is cleaned up in this function, so there is nothing for the caller to free.
+        /// In the event of an even number of data points, we'll take the lower median or higher median, depending on the value of `median_strategy`.
+        pub fn sortedStats(
+            self: *const MeterSelf,
+            gpa: Allocator,
+            median_strategy: enum { low_median, high_median },
+        ) Allocator.Error!SortedStats {
             if (self.data_points.items.len < 1) {
-                return 0;
+                return .zero;
             }
             const copy: []T = try gpa.dupe(T, self.data_points.items);
             defer gpa.free(copy);
+
             mem.sortUnstable(T, copy, {}, std.sort.asc(T));
-            const median_idx: usize = @divCeil(copy.len, 2) -| 1;
-            return copy[median_idx];
+
+            const median_idx: usize = switch (median_strategy) {
+                .low_median => @divCeil(copy.len, 2) - 1,
+                .high_median => @divFloor(copy.len, 2),
+            };
+            return .{
+                .low = copy[0],
+                .median = copy[median_idx],
+                .high = copy[copy.len - 1],
+            };
         }
 
         pub fn sum(self: *const MeterSelf) error{CannotBeCalculated}!f64 {
@@ -479,7 +507,8 @@ test "Meter median/avg - odd data points" {
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     var data_point: u8 = 1;
     while (meter.record(data_point)) data_point += 1;
-    try testing.expectEqual(2, try meter.median(testing.allocator));
+    try testing.expectEqual(2, (try meter.sortedStats(testing.allocator, .low_median)).median);
+    try testing.expectEqual(2, (try meter.sortedStats(testing.allocator, .high_median)).median);
     try testing.expectEqual(2.0, try meter.avg());
 }
 test "Meter median/avg - even data points" {
@@ -487,7 +516,8 @@ test "Meter median/avg - even data points" {
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     var data_point: u8 = 1;
     while (meter.record(data_point)) data_point += 1;
-    try testing.expectEqual(2, try meter.median(testing.allocator));
+    try testing.expectEqual(2, (try meter.sortedStats(testing.allocator, .low_median)).median);
+    try testing.expectEqual(3, (try meter.sortedStats(testing.allocator, .high_median)).median);
     try testing.expectEqual(2.5, try meter.avg());
 }
 test "Meter(f128)" {
