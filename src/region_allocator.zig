@@ -4,6 +4,10 @@
 //! When a region is reclaimed, the whole chain is added back to the free list.
 //! No invidual allocation is allowed to exceed the size of a region (doing so will invoke a panic).
 //! All memory used is pre-allocated. No new memory will be created while a `RegionAllocator` is in use.
+//! This allocator implementation performs faster than `ArenaAllocator` in release modes when there are lots of smaller allocations over the course of several operations
+//! (specifically in ReleaseSafe and inconsistently faster in ReleaseFast, about 50/50 which is faster).
+//! Alternatively, with this allocator, you can use pointer compression with handles instead of the `Allocator` implementation,
+//! which provides a 4-byte handle and avoids virtual function calls entirely.
 
 /// The mother ship that owns the regions and undivided buffer.
 /// Align the mothership to your max possible alignment among allocations you anticipate.
@@ -112,6 +116,31 @@ pub fn MotherShip(comptime alignment: Alignment) type {
             // insert this chain at the front: `region` is our head
             tail.node.next = self.free_list.first;
             self.free_list.first = &region.node;
+        }
+
+        /// Get the value from a handle
+        pub fn get(self: *const MotherShipSelf, comptime T: type, handle: Handle) *T {
+            comptime assert(@alignOf(T) <= alignment.toByteUnits());
+            if (comptime builtin.mode.runtimeSafety()) {
+                self.validateHandle(handle);
+            }
+            return @alignCast(mem.bytesAsValue(T, handle.buffer(T, self.bytes)));
+        }
+
+        /// Get the slice from a multi-handle
+        pub fn getMulti(self: *const MotherShipSelf, comptime T: type, handle: MultiHandle(T)) []T {
+            comptime assert(@alignOf(T) <= alignment.toByteUnits());
+            if (comptime builtin.mode.runtimeSafety()) {
+                self.validateHandle(handle.offset);
+            }
+            return @alignCast(mem.bytesAsSlice(T, handle.buffer(self.bytes)));
+        }
+
+        fn validateHandle(self: *const MotherShipSelf, handle: Handle) void {
+            if (self.regionOf(self.bytes + @backingInt(handle))) |region| switch (region.state) {
+                .inactive => unreachable,
+                else => {},
+            } else unreachable;
         }
 
         fn claimRegionLocked(self: *MotherShipSelf, region_opts: RegionOpts, state: State) ?*Region(alignment) {
@@ -239,6 +268,37 @@ pub fn Region(alignment: Alignment) type {
         /// Free this chain
         pub fn freeChain(self: *RegionSelf) void {
             self.mother_ship.reclaimRegion(self);
+        }
+
+        /// Use for pointer compression if you have the opportunity.
+        /// We can avoid virtual function calls this way and can store pointers as handles with half the bytes.
+        pub fn createHandle(self: *RegionSelf, obj: anytype) error{OutOfMemory}!Handle {
+            const T = @TypeOf(obj);
+            comptime assert(@alignOf(T) <= alignment.toByteUnits());
+            if (alloc(self, @sizeOf(T), Alignment.of(T), @returnAddress())) |ptr| {
+                @memcpy(ptr[0..@sizeOf(T)], &mem.toBytes(obj));
+                return @fromBackingInt(
+                    @intCast(@intFromPtr(ptr) - @intFromPtr(self.mother_ship.bytes)),
+                );
+            }
+            return error.OutOfMemory;
+        }
+
+        /// Use for pointer compression if you have the opportunity.
+        /// We can avoid virtual function calls this way and can store pointers as handles with half the bytes.
+        pub fn createMultiHandle(self: *RegionSelf, comptime T: type, slice: []const T) error{OutOfMemory}!MultiHandle(T) {
+            comptime assert(@alignOf(T) <= alignment.toByteUnits());
+            const len: usize = @sizeOf(T) * slice.len;
+            if (alloc(self, @sizeOf(T) * slice.len, Alignment.of(T), @returnAddress())) |ptr| {
+                @memcpy(ptr[0..len], mem.sliceAsBytes(slice));
+                return .{
+                    .offset = @fromBackingInt(
+                        @intCast(@intFromPtr(ptr) - @intFromPtr(self.mother_ship.bytes)),
+                    ),
+                    .len = @intCast(slice.len),
+                };
+            }
+            return error.OutOfMemory;
         }
 
         /// Updates the hint on `head` if successfully extended
@@ -409,8 +469,8 @@ pub fn Region(alignment: Alignment) type {
             }
 
             if (new_len <= memory.len) {
-                const sub: usize = memory.len - new_len;
-                resolved.idx -= @intCast(sub);
+                const sub: u32 = @intCast(memory.len - new_len);
+                resolved.idx -= sub;
                 return true;
             }
 
@@ -660,6 +720,29 @@ const State = enum(u8) {
     vassal,
 };
 
+/// Use for pointer compression if the `region_count` * `region_size` can fit in a u32.
+/// Represents a compressed pointer.
+pub const Handle = enum(u32) {
+    _,
+
+    fn buffer(self: Handle, comptime T: type, ptr: [*]u8) []u8 {
+        return ptr[@backingInt(self)..][0..@sizeOf(T)];
+    }
+};
+
+/// Use for pointer compression if the `region_count` * `region_size` can fit in a u32.
+/// Represents a compressed slice.
+pub fn MultiHandle(comptime T: type) type {
+    return struct {
+        offset: Handle,
+        len: u32,
+
+        fn buffer(self: MultiHandle(T), ptr: [*]u8) []u8 {
+            return ptr[@backingInt(self.offset)..][0..(self.len * @sizeOf(T))];
+        }
+    };
+}
+
 const landmine = @import("minefield.zig").set(enum { init_bytes, init_regions }, error{OutOfMemory});
 
 const log = if (builtin.is_test) struct {
@@ -839,6 +922,60 @@ test "thread_safe" {
         }
         try group.await(testing.io);
     }
+}
+test "handle" {
+    const S = struct {
+        field: u32,
+        other_field: [16]u8,
+    };
+
+    var mother_ship: MotherShip(.@"8") = undefined;
+    try mother_ship.init(testing.allocator, .{ .region_size = 256, .region_count = 4 });
+    defer mother_ship.deinit(testing.allocator);
+
+    const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.NoMoreRegions;
+    const to_store: S = .{ .field = 119, .other_field = @splat('A') };
+    const handle: Handle = try region.createHandle(to_store);
+    const s: *S = mother_ship.get(S, handle);
+
+    try testing.expectEqual(119, s.field);
+    try testing.expectEqual(@as([16]u8, @splat('A')), s.other_field);
+
+    s.field = 120;
+
+    const s_val: S = mother_ship.get(S, handle).*;
+    try testing.expectEqual(120, s_val.field);
+    try testing.expectEqual(@as([16]u8, @splat('A')), s_val.other_field);
+}
+test "multi-handle" {
+    const S = struct {
+        field: u32,
+        other_field: [16]u8,
+    };
+
+    var mother_ship: MotherShip(.@"8") = undefined;
+    try mother_ship.init(testing.allocator, .{ .region_size = 256, .region_count = 4 });
+    defer mother_ship.deinit(testing.allocator);
+
+    const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.NoMoreRegions;
+    const to_store: []const S = &.{
+        .{ .field = 1, .other_field = @splat('A') },
+        .{ .field = 2, .other_field = @splat('B') },
+    };
+    const handle: MultiHandle(S) = try region.createMultiHandle(S, to_store);
+    try testing.expectEqual(2, handle.len);
+
+    var esses: []S = mother_ship.getMulti(S, handle);
+    try testing.expectEqual(1, esses[0].field);
+    try testing.expectEqual(@as([16]u8, @splat('A')), esses[0].other_field);
+
+    const s_2: *S = &esses[1];
+    try testing.expectEqual(2, s_2.field);
+    try testing.expectEqual(@as([16]u8, @splat('B')), s_2.other_field);
+
+    s_2.field = 3;
+    esses = mother_ship.getMulti(S, handle);
+    try testing.expectEqual(3, esses[1].field);
 }
 
 const std = @import("std");

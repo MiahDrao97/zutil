@@ -1,3 +1,9 @@
+const Error =
+    Io.File.Writer.Error ||
+    Io.ConcurrentError ||
+    benchmark.Runner.Error ||
+    error{CannotBeCalculated};
+
 pub fn main(init: std.process.Init) !void {
     var arg_iter = try init.minimal.args.iterateAllocator(init.gpa);
     defer arg_iter.deinit();
@@ -38,7 +44,6 @@ pub fn main(init: std.process.Init) !void {
         if (r == .benchmark) {
             try runBenchmark(init.io, init.gpa);
         }
-        return;
     } else |err| {
         switch (err) {
             error.ConvertFailure => print("ERR: Cannot convert argument 'required' (value='{s}') to {s}\n", .{ required.value.?, @typeName(MyEnum) }),
@@ -48,14 +53,38 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn runBenchmark(io: Io, gpa: Allocator) (Io.ConcurrentError || benchmark.Runner.Error)!void {
+fn runBenchmark(io: Io, gpa: Allocator) Error!void {
     var mother_ship: region_allocator.MotherShip(.@"8") = undefined;
     try mother_ship.init(gpa, .{ .region_size = 1024, .region_count = 10 });
     defer mother_ship.deinit(gpa);
 
-    var runner: benchmark.Runner = .init(gpa, .{ .track_allocations = .{} });
-    const results: benchmark.Results = try benchmarkRegionAllocator(io, &runner, &mother_ship);
-    defer results.deinit(runner);
+    var arena: ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try arena.allocator().allocBytesAligned(
+        .@"8",
+        mother_ship.opts.region_size * mother_ship.opts.region_count,
+        @returnAddress(),
+    );
+    _ = arena.reset(.retain_capacity);
+
+    var runner: benchmark.Runner = .init(gpa, .metered_allocator);
+
+    var region_allocator_results: benchmark.Results = try benchmarkRegionAllocator(io, &runner, &mother_ship);
+    defer region_allocator_results.deinit(&runner);
+
+    var arena_results: benchmark.Results = try benchmarkArenaAllocator(io, &runner, &arena);
+    defer arena_results.deinit(&runner);
+
+    var buf: [1024]u8 = undefined;
+    var out: Io.File.Writer = .init(.stdout(), io, &buf);
+    benchmark.Results.dump(
+        &out.interface,
+        &.{ region_allocator_results, arena_results },
+        &.{ "region_allocator", "arena" },
+    ) catch |err| return switch (err) {
+        error.WriteFailed => out.err.?,
+        else => |e| e,
+    };
 }
 
 fn benchmarkRegionAllocator(
@@ -63,7 +92,7 @@ fn benchmarkRegionAllocator(
     runner: *benchmark.Runner,
     mother_ship: *region_allocator.MotherShip(.@"8"),
 ) benchmark.Runner.Error!benchmark.Results {
-    return try runner.run(io, .{}, struct {
+    return try runner.run(io, .{ .runs_per_batch = 10, .run_batches = 5000 }, struct {
         fn run(r: *benchmark.Runner, m: *region_allocator.MotherShip(.@"8")) Allocator.Error!void {
             const region: *region_allocator.Region(.@"8") = m.claimRegion(.{
                 .packing_strategy = .{ .first_open = 8 },
@@ -71,8 +100,11 @@ fn benchmarkRegionAllocator(
             defer region.freeChain();
 
             const allocator: Allocator = region.allocator();
-            r.tracked_allocator.?.backing = allocator;
-            // TODO : allocate stuff!
+            r.tracked_allocator.metered_allocator.backing = allocator;
+
+            for (0..10) |_| {
+                _ = try allocator.alloc(u8, 256);
+            }
         }
     }.run, .{ runner, mother_ship });
 }
@@ -82,13 +114,16 @@ fn benchmarkArenaAllocator(
     runner: *benchmark.Runner,
     arena: *ArenaAllocator,
 ) benchmark.Runner.Error!benchmark.Results {
-    return try runner.run(io, .{}, struct {
+    return try runner.run(io, .{ .runs_per_batch = 10, .run_batches = 5000 }, struct {
         fn run(r: *benchmark.Runner, a: *ArenaAllocator) Allocator.Error!void {
-            defer a.reset(.retain_capacity);
+            defer _ = a.reset(.retain_capacity);
 
             const allocator: Allocator = a.allocator();
-            r.tracked_allocator.?.backing = allocator;
-            // TODO : allocate stuff!
+            r.tracked_allocator.metered_allocator.backing = allocator;
+
+            for (0..10) |_| {
+                _ = try allocator.alloc(u8, 256);
+            }
         }
     }.run, .{ runner, arena });
 }

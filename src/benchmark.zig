@@ -231,7 +231,43 @@ pub const Results = struct {
     /// Meter for how long each run took
     elapsed_time_meter: Meter(i96),
 
-    // TODO : dump
+    pub fn dump(
+        writer: *Io.Writer,
+        results: []const Results,
+        comptime result_names: []const []const u8,
+    ) error{ CannotBeCalculated, WriteFailed }!void {
+        std.debug.assert(results.len == result_names.len);
+
+        const cell_width: usize = comptime cell_width: {
+            var sum: usize = 0;
+            for (result_names) |r| sum += r.len;
+            break :cell_width @max(sum, 13);
+        };
+        const header_fmt: []const u8 = comptimePrint(comptimePrint(
+            "| {{s:<{d}}} | {{s:<{d}}} | {{s:<{d}.3}} | {{s:<{d}.3}} |\n",
+            .{ cell_width, cell_width, cell_width, cell_width },
+        ), .{ "Results", "Alloc (count)", "Alloc (bytes)", "Time (ns)" });
+
+        const horizontal_line: [(cell_width * 4) + 13]u8 = @splat('-');
+        try writer.writeAll(horizontal_line ++ "\n");
+        try writer.writeAll(header_fmt);
+        try writer.writeAll(horizontal_line ++ "\n");
+
+        const row_fmt: []const u8 = comptimePrint(
+            "| {{s:<{d}}} | {{?d:>{d}.3}} | {{?d:>{d}.3}} | {{d:>{d}.3}} |\n",
+            .{ cell_width, cell_width, cell_width, cell_width },
+        );
+        for (results, result_names) |r, name| {
+            try writer.print(row_fmt, .{
+                name,
+                if (r.allocations) |a| try a.avg() else null,
+                if (r.allocated_bytes) |a| try a.avg() else null,
+                try r.elapsed_time_meter.avg(),
+            });
+            try writer.writeAll(horizontal_line ++ "\n");
+        }
+        try writer.flush();
+    }
 
     pub fn deinit(self: *Results, runner: *const Runner) void {
         if (self.allocations) |*a| a.data_points.deinit(runner.internal_allocator);
@@ -491,3 +527,4 @@ const Allocator = mem.Allocator;
 const Alignment = mem.Alignment;
 const ArrayList = std.ArrayList;
 const SafeAllocator = std.heap.SafeAllocator;
+const comptimePrint = std.fmt.comptimePrint;

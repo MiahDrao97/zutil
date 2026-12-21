@@ -501,7 +501,7 @@ pub const Formatting = struct {
                     else => if (mem.findScalar(u8, separator_characters, char)) |_|
                         .{ .fill = format_str[i..][0..1] }
                     else
-                        @compileError("Unexpected character '" ++ @as([]const u8, &.{char}) ++ "' in date-time format."),
+                        @compileError("Unexpected character '" ++ .{char} ++ "' in date-time format."),
                 };
                 switch (next) {
                     .fill => |new_fill| switch (current) {
