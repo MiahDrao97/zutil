@@ -505,19 +505,35 @@ pub fn Meter(comptime T: type) type {
 test "Meter median/avg - odd data points" {
     var buffer: [3]u8 = undefined;
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
-    var data_point: u8 = 1;
-    while (meter.record(data_point)) data_point += 1;
-    try testing.expectEqual(2, (try meter.sortedStats(testing.allocator, .low_median)).median);
-    try testing.expectEqual(2, (try meter.sortedStats(testing.allocator, .high_median)).median);
+    for ([_]u8{ 3, 1, 2 }) |d| try testing.expect(meter.record(d));
+
+    var stats: Meter(u8).SortedStats = try meter.sortedStats(testing.allocator, .low_median);
+    try testing.expectEqual(1, stats.low);
+    try testing.expectEqual(2, stats.median);
+    try testing.expectEqual(3, stats.high);
+
+    stats = try meter.sortedStats(testing.allocator, .high_median);
+    try testing.expectEqual(1, stats.low);
+    try testing.expectEqual(2, stats.median);
+    try testing.expectEqual(3, stats.high);
+
     try testing.expectEqual(2.0, try meter.avg());
 }
 test "Meter median/avg - even data points" {
     var buffer: [4]u8 = undefined;
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
-    var data_point: u8 = 1;
-    while (meter.record(data_point)) data_point += 1;
-    try testing.expectEqual(2, (try meter.sortedStats(testing.allocator, .low_median)).median);
-    try testing.expectEqual(3, (try meter.sortedStats(testing.allocator, .high_median)).median);
+    for ([_]u8{ 3, 4, 1, 2 }) |d| try testing.expect(meter.record(d));
+
+    var stats: Meter(u8).SortedStats = try meter.sortedStats(testing.allocator, .low_median);
+    try testing.expectEqual(1, stats.low);
+    try testing.expectEqual(2, stats.median);
+    try testing.expectEqual(4, stats.high);
+
+    stats = try meter.sortedStats(testing.allocator, .high_median);
+    try testing.expectEqual(1, stats.low);
+    try testing.expectEqual(3, stats.median);
+    try testing.expectEqual(4, stats.high);
+
     try testing.expectEqual(2.5, try meter.avg());
 }
 test "Meter(f128)" {
