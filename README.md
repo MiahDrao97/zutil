@@ -528,3 +528,73 @@ Each entry cannot exceed `std.math.maxInt(u16)` bytes.
 I feel like that's pretty reasonable, especially since entries are shallow copies.
 If this limitation becomes an issue, I recommend heap allocating portions of the entry
 (again, you can always pass in a callback to free that memory on expiration).
+
+# `region_allocator` namespace
+A take on the `FixedBufferAllocator`, where we create X aligned bytes and divide them into Y regions.
+The `MotherShip(alignment)` owns the full buffer, while each `Region(alignment)` owns a division of the full buffer.
+The `Region(alignment)` is the struct that actually implements `Allocator`.
+When a region runs out of memory, it's able to pop a new region from the mother ship and chain onto the next region.
+When a region is reclaimed, the whole chain is added back to the mother ship's free list.
+All memory used is pre-allocated. No new memory will be created while a `RegionAllocator` is in use.
+If an allocation is larger than the region's size or alignment, it will always return `error.OutOfMemory`.
+This allocator implementation performs faster than `ArenaAllocator` in release modes when there are lots of smaller allocations over the course of several operations (specifically in ReleaseSafe and inconsistently faster in ReleaseFast, about 50/50 which is faster).
+
+```zig
+const std = @import("std");
+const zutil = @import("zutil");
+const testing = std.testing;
+const region_allocator = zutil.region_allocator;
+const Allocator = std.mem.Allocator;
+
+const opts: region_allocator.Opts = .{ .region_size = 256, .region_count = 4 };
+// 2-step initialization; ensure the location the mother ship is pinned
+var mother_ship: region_allocator.MotherShip(.@"8") = undefined;
+try mother_ship.init(testing.allocator, opts);
+defer mother_ship.deinit(testing.allocator);
+
+// when a region is claimed, you can configure if a region chain should be threadsafe or not (mother ship is always threadsafe)
+const region: *region_allocator.Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.OutOfMemory;
+defer region.freeChain();
+const gpa: Allocator = region.allocator();
+// use the allocator...
+
+```
+
+Alternatively, with this allocator, you can use pointer compression with handles instead of the `Allocator` implementation,
+which provides a 4-byte handle and avoids virtual function calls entirely.
+
+```zig
+const testing = @import("std").testing;
+const zutil = @import("zutil");
+const region_allocator = zutil.region_allocator;
+const MotherShip = region_allocator.MotherShip;
+const Region = region_allocator.Region;
+const Handle = region_allocator.Handle;
+const MultiHandle = region_allocator.MultiHandle;
+const S = struct {
+    field: u32,
+    other_field: [16]u8,
+};
+
+// 2-step initialization; ensure the location the mother ship is pinned
+var mother_ship: MotherShip(.@"8") = undefined;
+try mother_ship.init(testing.allocator, .{ .region_size = 256, .region_count = 4 });
+defer mother_ship.deinit(testing.allocator);
+
+// will return null if the free list is empty
+const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.OutOfMemory;
+const to_store: S = .{ .field = 119, .other_field = @splat('A') };
+// 32-bit handle instead of pointer
+const handle: Handle = try region.createHandle(to_store);
+const s: *S = mother_ship.get(S, handle);
+_ = s;
+
+// 64-bit "multi" handle, which is just a 32-bit offset and 32-bit length (compressed slice)
+const slice: []const S = &.{
+    .{ .field = 1, .other_field = @splat('A') },
+    .{ .field = 2, .other_field = @splat('B') },
+};
+const multi_handle: MultiHandle(S) = try region.createMultiHandle(S, slice);
+const esses: []S = mother_ship.getMulti(S, multi_handle);
+_ = esses;
+```

@@ -1,8 +1,7 @@
 //! A take on the `FixedBufferAllocator`, where we create X aligned bytes and divide them into Y regions.
 //! Each region is essentially an implementation like `FixedBufferAllocator` (the mother ship does not implement `Allocator`).
-//! However, when memory runs out in a region, it's able to pop a new region from the mothershipand chain allocations to the next region.
+//! However, when memory runs out in a region, it's able to pop a new region from the mother ship and chain allocations to the next region.
 //! When a region is reclaimed, the whole chain is added back to the free list.
-//! No invidual allocation is allowed to exceed the size of a region (doing so will invoke a panic).
 //! All memory used is pre-allocated. No new memory will be created while a `RegionAllocator` is in use.
 //! This allocator implementation performs faster than `ArenaAllocator` in release modes when there are lots of smaller allocations over the course of several operations
 //! (specifically in ReleaseSafe and inconsistently faster in ReleaseFast, about 50/50 which is faster).
@@ -213,7 +212,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
 }
 
 /// Technically, this struct is what actually implements `Allocator`.
-/// No allocation is allowed to exceed a region's buffer size (doing so will invoke a panic).
+/// If an allocation is larger than the region's size or alignment, it will always return `error.OutOfMemory`.
 /// Currently, next allocations start at the head of the chain and iterate until the next hole that can fit the alloation, resulting in O(n) time, where n is the number of regions in the chain.
 /// Keep that in mind when configuring `region_size` on the mothership.
 /// Chaining should be considered a cold(er) path.

@@ -506,6 +506,7 @@ test "Meter median/avg - odd data points" {
     var buffer: [3]u8 = undefined;
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     for ([_]u8{ 3, 1, 2 }) |d| try testing.expect(meter.record(d));
+    try testing.expect(!meter.record(4));
 
     var stats: Meter(u8).SortedStats = try meter.sortedStats(testing.allocator, .low_median);
     try testing.expectEqual(1, stats.low);
@@ -523,6 +524,7 @@ test "Meter median/avg - even data points" {
     var buffer: [4]u8 = undefined;
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     for ([_]u8{ 3, 4, 1, 2 }) |d| try testing.expect(meter.record(d));
+    try testing.expect(!meter.record(5));
 
     var stats: Meter(u8).SortedStats = try meter.sortedStats(testing.allocator, .low_median);
     try testing.expectEqual(1, stats.low);
