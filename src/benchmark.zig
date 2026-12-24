@@ -365,22 +365,6 @@ pub fn Meter(comptime T: type) type {
 
         const MeterSelf = @This();
 
-        /// Stats acquired from sorting our data points
-        pub const SortedStats = struct {
-            /// Lowest value recorded
-            low: T,
-            /// Median value recorded
-            median: T,
-            /// Lowest value recorded
-            high: T,
-
-            pub const zero: SortedStats = .{
-                .low = 0,
-                .median = 0,
-                .high = 0,
-            };
-        };
-
         /// All meters are bounded for simplicity.
         /// It's the most convenient if they simply don't return OOM errors while recording data points
         /// We'll lean on pre-configured overflow behavior if we end up recording more data than we have room for.
@@ -427,7 +411,7 @@ pub fn Meter(comptime T: type) type {
             self: *const MeterSelf,
             gpa: Allocator,
             median_strategy: enum { low_median, high_median },
-        ) Allocator.Error!SortedStats {
+        ) Allocator.Error!SortedStats(T) {
             if (self.data_points.items.len < 1) {
                 return .zero;
             }
@@ -502,13 +486,31 @@ pub fn Meter(comptime T: type) type {
     };
 }
 
+/// Stats acquired from sorting our data points
+pub fn SortedStats(comptime T: type) type {
+    return struct {
+        /// Lowest value recorded
+        low: T,
+        /// Median value recorded
+        median: T,
+        /// Lowest value recorded
+        high: T,
+
+        pub const zero: SortedStats(T) = .{
+            .low = 0,
+            .median = 0,
+            .high = 0,
+        };
+    };
+}
+
 test "Meter median/avg - odd data points" {
     var buffer: [3]u8 = undefined;
     var meter: Meter(u8) = .init(&buffer, .no_overflow, .single_threaded);
     for ([_]u8{ 3, 1, 2 }) |d| try testing.expect(meter.record(d));
     try testing.expect(!meter.record(4));
 
-    var stats: Meter(u8).SortedStats = try meter.sortedStats(testing.allocator, .low_median);
+    var stats: SortedStats(u8) = try meter.sortedStats(testing.allocator, .low_median);
     try testing.expectEqual(1, stats.low);
     try testing.expectEqual(2, stats.median);
     try testing.expectEqual(3, stats.high);
@@ -526,7 +528,7 @@ test "Meter median/avg - even data points" {
     for ([_]u8{ 3, 4, 1, 2 }) |d| try testing.expect(meter.record(d));
     try testing.expect(!meter.record(5));
 
-    var stats: Meter(u8).SortedStats = try meter.sortedStats(testing.allocator, .low_median);
+    var stats: SortedStats(u8) = try meter.sortedStats(testing.allocator, .low_median);
     try testing.expectEqual(1, stats.low);
     try testing.expectEqual(2, stats.median);
     try testing.expectEqual(4, stats.high);
