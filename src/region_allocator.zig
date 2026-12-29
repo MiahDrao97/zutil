@@ -119,7 +119,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
 
         /// Get the value from a handle
         pub fn get(self: *const MotherShipSelf, comptime T: type, handle: Handle) *T {
-            comptime assert(@alignOf(T) <= alignment.toByteUnits());
+            comptime assert(Alignment.of(T).compare(.lte, alignment));
             if (comptime builtin.mode.runtimeSafety()) {
                 self.validateHandle(handle);
             }
@@ -128,7 +128,7 @@ pub fn MotherShip(comptime alignment: Alignment) type {
 
         /// Get the slice from a multi-handle
         pub fn getMulti(self: *const MotherShipSelf, comptime T: type, handle: MultiHandle(T)) []T {
-            comptime assert(@alignOf(T) <= alignment.toByteUnits());
+            comptime assert(Alignment.of(T).compare(.lte, alignment));
             if (comptime builtin.mode.runtimeSafety()) {
                 self.validateHandle(handle.offset);
             }
@@ -251,9 +251,8 @@ pub fn Region(alignment: Alignment) type {
             .free = threadSafeFree,
         };
 
-        /// Choose `.single_threaded` if you anticipate a region chain belonging to a single thread.
-        /// Otherwise, `.thread_safe` can handle multiple threads sharing the same region chain.
-        /// Only call this method on the head of a region chain; assertions in allocator implementions ensure we're at the head of the chain.
+        /// Only call this method on the head of a region chain;
+        /// assertions in allocator implementions ensure we're at the head of the chain.
         pub fn allocator(self: *RegionSelf) Allocator {
             return .{
                 .ptr = self,
@@ -273,8 +272,11 @@ pub fn Region(alignment: Alignment) type {
         /// We can avoid virtual function calls this way and can store pointers as handles with half the bytes.
         pub fn createHandle(self: *RegionSelf, obj: anytype) error{OutOfMemory}!Handle {
             const T = @TypeOf(obj);
-            comptime assert(@alignOf(T) <= alignment.toByteUnits());
-            if (alloc(self, @sizeOf(T), Alignment.of(T), @returnAddress())) |ptr| {
+            comptime assert(Alignment.of(T).compare(.lte, alignment));
+            if (switch (self.opts.safety) {
+                .single_threaded => alloc(self, @sizeOf(T), Alignment.of(T), @returnAddress()),
+                .thread_safe => threadSafeAlloc(self, @sizeOf(T), Alignment.of(T), @returnAddress()),
+            }) |ptr| {
                 @memcpy(ptr[0..@sizeOf(T)], &mem.toBytes(obj));
                 return @fromBackingInt(
                     @intCast(@intFromPtr(ptr) - @intFromPtr(self.mother_ship.bytes)),
@@ -286,9 +288,12 @@ pub fn Region(alignment: Alignment) type {
         /// Use for pointer compression if you have the opportunity.
         /// We can avoid virtual function calls this way and can store pointers as handles with half the bytes.
         pub fn createMultiHandle(self: *RegionSelf, comptime T: type, slice: []const T) error{OutOfMemory}!MultiHandle(T) {
-            comptime assert(@alignOf(T) <= alignment.toByteUnits());
+            comptime assert(Alignment.of(T).compare(.lte, alignment));
             const len: usize = @sizeOf(T) * slice.len;
-            if (alloc(self, @sizeOf(T) * slice.len, Alignment.of(T), @returnAddress())) |ptr| {
+            if (switch (self.opts.safety) {
+                .single_threaded => alloc(self, len, Alignment.of(T), @returnAddress()),
+                .thread_safe => threadSafeAlloc(self, len, Alignment.of(T), @returnAddress()),
+            }) |ptr| {
                 @memcpy(ptr[0..len], mem.sliceAsBytes(slice));
                 return .{
                     .offset = @fromBackingInt(
