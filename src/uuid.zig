@@ -123,7 +123,7 @@ pub const Uuid = extern struct {
     /// Create a UUIDv4
     pub fn v4(io: Io) Uuid {
         var uuid: Uuid = undefined;
-        io.random(&uuid.bytes);
+        io.randomSecure(&uuid.bytes) catch io.random(&uuid.bytes);
 
         // since this is v4, the 7th byte must start with 4
         uuid.bytes[6] &= 0x0f;
@@ -172,7 +172,7 @@ pub const Uuid = extern struct {
         };
         @memcpy(uuid.bytes[0..6], ms_bytes);
 
-        io.random(uuid.bytes[6..]);
+        io.randomSecure(uuid.bytes[6..]) catch io.random(uuid.bytes[6..]);
 
         // since this is v7 the 7th byte must start with 7
         uuid.bytes[6] &= 0x0f;
