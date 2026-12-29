@@ -4,7 +4,7 @@
 //! When a region is reclaimed, the whole chain is added back to the free list.
 //! All memory used is pre-allocated. No new memory will be created while a `RegionAllocator` is in use.
 //! This allocator implementation performs faster than `ArenaAllocator` in release modes when there are lots of smaller allocations over the course of several operations
-//! (specifically in ReleaseSafe and inconsistently faster in ReleaseFast, about 50/50 which is faster).
+//! (specifically in release modes but is slower in debug builds).
 //! Alternatively, with this allocator, you can use pointer compression with handles instead of the `Allocator` implementation,
 //! which provides a 4-byte handle and avoids virtual function calls entirely.
 

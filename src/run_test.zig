@@ -92,7 +92,7 @@ fn benchmarkRegionAllocator(
     runner: *benchmark.Runner,
     mother_ship: *region_allocator.MotherShip(.@"8"),
 ) benchmark.Runner.Error!benchmark.Results {
-    return try runner.run(io, .{ .runs_per_batch = 10, .run_batches = 5000 }, struct {
+    return try runner.run(io, .{ .runs_per_batch = 10, .run_batches = 100_000 }, struct {
         fn run(r: *benchmark.Runner, m: *region_allocator.MotherShip(.@"8")) Allocator.Error!void {
             const region: *region_allocator.Region(.@"8") = m.claimRegion(.{
                 .packing_strategy = .{ .first_open = 8 },
@@ -114,7 +114,7 @@ fn benchmarkArenaAllocator(
     runner: *benchmark.Runner,
     arena: *ArenaAllocator,
 ) benchmark.Runner.Error!benchmark.Results {
-    return try runner.run(io, .{ .runs_per_batch = 10, .run_batches = 5000 }, struct {
+    return try runner.run(io, .{ .runs_per_batch = 10, .run_batches = 100_000 }, struct {
         fn run(r: *benchmark.Runner, a: *ArenaAllocator) Allocator.Error!void {
             defer _ = a.reset(.retain_capacity);
 
