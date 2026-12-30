@@ -272,10 +272,11 @@ pub fn Region(alignment: Alignment) type {
         /// We can avoid virtual function calls this way and can store pointers as handles with half the bytes.
         pub fn createHandle(self: *RegionSelf, obj: anytype) error{OutOfMemory}!Handle {
             const T = @TypeOf(obj);
-            comptime assert(Alignment.of(T).compare(.lte, alignment));
+            const alignment_obj: Alignment = .of(T);
+            comptime assert(alignment_obj.compare(.lte, alignment));
             if (switch (self.opts.safety) {
-                .single_threaded => alloc(self, @sizeOf(T), Alignment.of(T), @returnAddress()),
-                .thread_safe => threadSafeAlloc(self, @sizeOf(T), Alignment.of(T), @returnAddress()),
+                .single_threaded => alloc(self, @sizeOf(T), alignment_obj, @returnAddress()),
+                .thread_safe => threadSafeAlloc(self, @sizeOf(T), alignment_obj, @returnAddress()),
             }) |ptr| {
                 @memcpy(ptr[0..@sizeOf(T)], &mem.toBytes(obj));
                 return @fromBackingInt(
@@ -288,11 +289,12 @@ pub fn Region(alignment: Alignment) type {
         /// Use for pointer compression if you have the opportunity.
         /// We can avoid virtual function calls this way and can store pointers as handles with half the bytes.
         pub fn createMultiHandle(self: *RegionSelf, comptime T: type, slice: []const T) error{OutOfMemory}!MultiHandle(T) {
-            comptime assert(Alignment.of(T).compare(.lte, alignment));
+            const alignment_slice: Alignment = .of(T);
+            comptime assert(alignment_slice.compare(.lte, alignment));
             const len: usize = @sizeOf(T) * slice.len;
             if (switch (self.opts.safety) {
-                .single_threaded => alloc(self, len, Alignment.of(T), @returnAddress()),
-                .thread_safe => threadSafeAlloc(self, len, Alignment.of(T), @returnAddress()),
+                .single_threaded => alloc(self, len, alignment_slice, @returnAddress()),
+                .thread_safe => threadSafeAlloc(self, len, alignment_slice, @returnAddress()),
             }) |ptr| {
                 @memcpy(ptr[0..len], mem.sliceAsBytes(slice));
                 return .{
@@ -937,19 +939,22 @@ test "handle" {
     try mother_ship.init(testing.allocator, .{ .region_size = 256, .region_count = 4 });
     defer mother_ship.deinit(testing.allocator);
 
-    const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.NoMoreRegions;
-    const to_store: S = .{ .field = 119, .other_field = @splat('A') };
-    const handle: Handle = try region.createHandle(to_store);
-    const s: *S = mother_ship.get(S, handle);
+    inline for (@typeInfo(root.Concurrency).@"enum".field_values) |e| {
+        const safety: root.Concurrency = @fromBackingInt(e);
+        const region: *Region(.@"8") = mother_ship.claimRegion(.{ .safety = safety }) orelse return error.NoMoreRegions;
+        const to_store: S = .{ .field = 119, .other_field = @splat('A') };
+        const handle: Handle = try region.createHandle(to_store);
+        const s: *S = mother_ship.get(S, handle);
 
-    try testing.expectEqual(119, s.field);
-    try testing.expectEqual(@as([16]u8, @splat('A')), s.other_field);
+        try testing.expectEqual(119, s.field);
+        try testing.expectEqual(@as([16]u8, @splat('A')), s.other_field);
 
-    s.field = 120;
+        s.field = 120;
 
-    const s_val: S = mother_ship.get(S, handle).*;
-    try testing.expectEqual(120, s_val.field);
-    try testing.expectEqual(@as([16]u8, @splat('A')), s_val.other_field);
+        const s_val: S = mother_ship.get(S, handle).*;
+        try testing.expectEqual(120, s_val.field);
+        try testing.expectEqual(@as([16]u8, @splat('A')), s_val.other_field);
+    }
 }
 test "multi-handle" {
     const S = struct {
@@ -961,25 +966,28 @@ test "multi-handle" {
     try mother_ship.init(testing.allocator, .{ .region_size = 256, .region_count = 4 });
     defer mother_ship.deinit(testing.allocator);
 
-    const region: *Region(.@"8") = mother_ship.claimRegion(.{}) orelse return error.NoMoreRegions;
-    const to_store: []const S = &.{
-        .{ .field = 1, .other_field = @splat('A') },
-        .{ .field = 2, .other_field = @splat('B') },
-    };
-    const handle: MultiHandle(S) = try region.createMultiHandle(S, to_store);
-    try testing.expectEqual(2, handle.len);
+    inline for (@typeInfo(root.Concurrency).@"enum".field_values) |e| {
+        const safety: root.Concurrency = @fromBackingInt(e);
+        const region: *Region(.@"8") = mother_ship.claimRegion(.{ .safety = safety }) orelse return error.NoMoreRegions;
+        const to_store: []const S = &.{
+            .{ .field = 1, .other_field = @splat('A') },
+            .{ .field = 2, .other_field = @splat('B') },
+        };
+        const handle: MultiHandle(S) = try region.createMultiHandle(S, to_store);
+        try testing.expectEqual(2, handle.len);
 
-    var esses: []S = mother_ship.getMulti(S, handle);
-    try testing.expectEqual(1, esses[0].field);
-    try testing.expectEqual(@as([16]u8, @splat('A')), esses[0].other_field);
+        var esses: []S = mother_ship.getMulti(S, handle);
+        try testing.expectEqual(1, esses[0].field);
+        try testing.expectEqual(@as([16]u8, @splat('A')), esses[0].other_field);
 
-    const s_2: *S = &esses[1];
-    try testing.expectEqual(2, s_2.field);
-    try testing.expectEqual(@as([16]u8, @splat('B')), s_2.other_field);
+        const s_2: *S = &esses[1];
+        try testing.expectEqual(2, s_2.field);
+        try testing.expectEqual(@as([16]u8, @splat('B')), s_2.other_field);
 
-    s_2.field = 3;
-    esses = mother_ship.getMulti(S, handle);
-    try testing.expectEqual(3, esses[1].field);
+        s_2.field = 3;
+        esses = mother_ship.getMulti(S, handle);
+        try testing.expectEqual(3, esses[1].field);
+    }
 }
 
 const std = @import("std");
