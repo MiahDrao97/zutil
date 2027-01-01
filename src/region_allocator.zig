@@ -776,7 +776,7 @@ const log = if (builtin.is_test) struct {
 } else std.log.scoped(.region_allocator);
 
 // TODO : More basic tests to write
-// A multi-threaded test with several threads sharing one .thread_safe chain, run under -fsanitize-thread. This exercises bugs 2, 4 and 5.
+// A multi-threaded test with several threads sharing one .thread_safe chain, run under -fsanitize-thread.
 
 test "MotherShip init" {
     const opts: Opts = .{ .region_size = 256, .region_count = 4 };
@@ -905,7 +905,7 @@ test "thread_safe" {
         for (0..20) |i| {
             try group.concurrent(testing.io, struct {
                 fn worker(io: Io, gpa: Allocator, strategy: MemoryPackingStrategy, id: usize) void {
-                    // TODO : challenge specific things based on the specific configuration test case
+                    // TODO : challenge more specific things based on the specific configuration test case
 
                     // randomly sleep
                     var rand_seed: u64 = undefined;

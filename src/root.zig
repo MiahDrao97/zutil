@@ -97,13 +97,19 @@ pub fn Managed(comptime T: type) type {
     };
 }
 
+/// Single-threaded or thread-safe.
+/// This is used for configuration across a few types in this codebase.
 pub const Concurrency = enum {
     single_threaded,
     thread_safe,
 };
 
+/// A true spin-lock with `std.atomic.Mutex` when `.thread_safe` or simply `void` when `single_threaded`.
+/// This greatly simplifies code that requires differnt locking behavior based on its configured `Concurrency`.
 pub const SpinLock = union(Concurrency) {
+    /// Basically a no-op lock
     single_threaded,
+    /// True spin lock
     thread_safe: std.atomic.Mutex,
 
     pub fn tryLock(self: *SpinLock) bool {
