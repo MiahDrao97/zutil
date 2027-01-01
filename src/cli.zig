@@ -44,7 +44,7 @@ pub const Arg = struct {
                 if (iter.next()) |val| {
                     if (self.dirty) {
                         log.err("Argument '{s}' has already been assigned value: {?s}", .{ arg, self.value });
-                        return ParseError.AlreadyAssigned;
+                        return error.AlreadyAssigned;
                     }
                     self.dirty = true;
 
@@ -52,7 +52,7 @@ pub const Arg = struct {
                     break true;
                 }
                 log.err("No value provided for argument '{s}'", .{arg});
-                return ParseError.NoValueProvided;
+                return error.NoValueProvided;
             }
         } else false;
     }
@@ -66,17 +66,17 @@ pub const Arg = struct {
         return if (self.value) |v|
             switch (@typeInfo(T)) {
                 .int => |i| switch (i.signedness) {
-                    .signed => std.fmt.parseInt(T, v, 0) catch return ConvertError.ConvertFailure,
-                    .unsigned => std.fmt.parseUnsigned(T, v, 0) catch return ConvertError.ConvertFailure,
+                    .signed => std.fmt.parseInt(T, v, 0) catch return error.ConvertFailure,
+                    .unsigned => std.fmt.parseUnsigned(T, v, 0) catch return error.ConvertFailure,
                 },
-                .float => std.fmt.parseFloat(T, v) catch return ConvertError.ConvertFailure,
+                .float => std.fmt.parseFloat(T, v) catch return error.ConvertFailure,
                 .@"enum" => |e| std.meta.stringToEnum(T, v) orelse
                     std.enums.fromInt(T, try self.to(e.tag_type)) orelse
-                    return ConvertError.ConvertFailure,
+                    return error.ConvertFailure,
                 else => @compileError("Cannot convert to type `" ++ @typeName(T) ++ "`. Can only convert to integer, float, or enum."),
             }
         else
-            ConvertError.Unassigned;
+            error.Unassigned;
     }
 };
 
@@ -123,7 +123,7 @@ pub const Flag = struct {
     }
 
     fn toggle(self: *Flag) Error!void {
-        if (self.dirty) return Error.AlreadyToggled;
+        if (self.dirty) return error.AlreadyToggled;
         self.dirty = true;
         self.value = !self.value;
     }
@@ -159,9 +159,9 @@ pub const FlagSet = struct {
     }
 
     /// Initialize from an array, which allows us to determine the upper bound of memory required for this set.
-    pub fn initBounded(n: comptime_int, flags: [n]Flag.Named, buf: *[bytesForCapacity(n)]u8) Self {
+    pub fn initBounded(n: comptime_int, flags: *const [n]Flag.Named, buf: *[bytesForCapacity(n)]u8) Self {
         var fba: FixedBufferAllocator = .init(buf);
-        return init(fba.allocator(), &flags) catch unreachable;
+        return init(fba.allocator(), flags) catch unreachable;
     }
 
     /// Determined the number of bytes required for a buffer with capacity `n`
@@ -187,7 +187,7 @@ pub const FlagSet = struct {
                     };
                 } else {
                     log.err("Unknown flag '{c}'.", .{f});
-                    return Error.UnknownFlag;
+                    return error.UnknownFlag;
                 }
             }
             return true;
@@ -211,7 +211,7 @@ test Arg {
         _ = iter.next(); // skip first arg since that's the .exe
         while (iter.next()) |arg|
             try testing.expectError(
-                Arg.ParseError.NoValueProvided,
+                error.NoValueProvided,
                 some_value.parseFor(&.{"--some-val"}, arg, &iter),
             );
     }
@@ -348,28 +348,26 @@ test FlagSet {
     defer set.deinit(testing.allocator);
 
     try testing.expect(!try set.toggleAny("a"));
-    try testing.expectError(FlagSet.Error.UnknownFlag, set.toggleAny("-d"));
+    try testing.expectError(error.UnknownFlag, set.toggleAny("-d"));
     try testing.expect(try set.toggleAny("-a"));
     try testing.expect(a.value);
-    try testing.expectError(FlagSet.Error.AlreadyToggled, set.toggleAny("-a"));
+    try testing.expectError(error.AlreadyToggled, set.toggleAny("-a"));
 }
 comptime {
-    for (1..27) |n| {
-        _ = struct {
-            test "FlagSet does not panic on initBounded()" {
-                const letters: [n]u8 = std.simd.iota(u8, n) + @as(@Vector(n, u8), @splat('a'));
-                var flags: [n]Flag = @splat(.off);
-                var named: [n]Flag.Named = undefined;
-                for (&named, &flags, &letters) |*aliased, *f, letter|
-                    aliased.* = f.alias(letter);
+    for (1..27) |n| _ = struct {
+        test "FlagSet does not panic on initBounded()" {
+            const letters: [n]u8 = std.simd.iota(u8, n) + @as(@Vector(n, u8), @splat('a'));
+            var flags: [n]Flag = @splat(.off);
+            var named: [n]Flag.Named = undefined;
+            for (&named, &flags, &letters) |*aliased, *f, letter|
+                aliased.* = f.alias(letter);
 
-                var buf: [FlagSet.bytesForCapacity(n)]u8 = undefined;
-                // if our buffer size is wrong, the following line will panic:
-                const set: FlagSet = .initBounded(n, named, &buf);
-                try testing.expect(!try set.toggleAny(""));
-            }
-        };
-    }
+            var buf: [FlagSet.bytesForCapacity(n)]u8 = undefined;
+            // if our buffer size is wrong, the following line will panic:
+            const set: FlagSet = .initBounded(n, &named, &buf);
+            try testing.expect(!try set.toggleAny(""));
+        }
+    };
 }
 
 const log = if (@import("builtin").is_test) struct {

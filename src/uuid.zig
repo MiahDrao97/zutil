@@ -29,39 +29,32 @@ pub const Uuid = extern struct {
             self: Formatter,
             writer: *Io.Writer,
         ) Io.Writer.Error!void {
-            switch (self.opts.seperator) {
-                .none => switch (self.opts.casing) {
-                    .lower => try writer.print("{x}", .{self.uuid.bytes}),
-                    .upper => try writer.print("{X}", .{self.uuid.bytes}),
-                },
-                // 8-4-4-4-12 format, or whichever separator
-                else => |x| {
-                    const char: u8 = x.char().?;
-                    switch (self.opts.casing) {
-                        .lower => try writer.print("{x}{c}{x}{c}{x}{c}{x}{c}{x}", .{
-                            self.uuid.bytes[0..4],
-                            char,
-                            self.uuid.bytes[4..][0..2],
-                            char,
-                            self.uuid.bytes[6..][0..2],
-                            char,
-                            self.uuid.bytes[8..][0..2],
-                            char,
-                            self.uuid.bytes[10..],
-                        }),
-                        .upper => try writer.print("{X}{c}{X}{c}{X}{c}{X}{c}{X}", .{
-                            self.uuid.bytes[0..4],
-                            char,
-                            self.uuid.bytes[4..][0..2],
-                            char,
-                            self.uuid.bytes[6..][0..2],
-                            char,
-                            self.uuid.bytes[8..][0..2],
-                            char,
-                            self.uuid.bytes[10..],
-                        }),
-                    }
-                },
+            if (self.opts.seperator.char()) |char| switch (self.opts.casing) {
+                .lower => try writer.print("{x}{c}{x}{c}{x}{c}{x}{c}{x}", .{
+                    self.uuid.bytes[0..4],
+                    char,
+                    self.uuid.bytes[4..][0..2],
+                    char,
+                    self.uuid.bytes[6..][0..2],
+                    char,
+                    self.uuid.bytes[8..][0..2],
+                    char,
+                    self.uuid.bytes[10..],
+                }),
+                .upper => try writer.print("{X}{c}{X}{c}{X}{c}{X}{c}{X}", .{
+                    self.uuid.bytes[0..4],
+                    char,
+                    self.uuid.bytes[4..][0..2],
+                    char,
+                    self.uuid.bytes[6..][0..2],
+                    char,
+                    self.uuid.bytes[8..][0..2],
+                    char,
+                    self.uuid.bytes[10..],
+                }),
+            } else switch (self.opts.casing) {
+                .lower => try writer.print("{x}", .{self.uuid.bytes}),
+                .upper => try writer.print("{X}", .{self.uuid.bytes}),
             }
         }
     };
@@ -130,7 +123,7 @@ pub const Uuid = extern struct {
     /// Create a UUIDv4
     pub fn v4(io: Io) Uuid {
         var uuid: Uuid = undefined;
-        io.random(&uuid.bytes);
+        io.randomSecure(&uuid.bytes) catch io.random(&uuid.bytes);
 
         // since this is v4, the 7th byte must start with 4
         uuid.bytes[6] &= 0x0f;
@@ -174,17 +167,12 @@ pub const Uuid = extern struct {
         const ms: i48 = @truncate(timestamp.toMilliseconds());
         // These need to be represented as big endian
         const ms_bytes: *const [6]u8 = switch (@import("builtin").target.cpu.arch.endian()) {
-            .little => little_endian: {
-                var ms_big: [6]u8 = undefined;
-                const ms_little: *const [6]u8 = @ptrCast(&ms);
-                for (&ms_big, 1..) |*b, i| b.* = ms_little[6 - i];
-                break :little_endian &ms_big;
-            },
+            .little => @ptrCast(&@byteSwap(ms)),
             .big => @ptrCast(&ms),
         };
         @memcpy(uuid.bytes[0..6], ms_bytes);
 
-        io.random(uuid.bytes[6..]);
+        io.randomSecure(uuid.bytes[6..]) catch io.random(uuid.bytes[6..]);
 
         // since this is v7 the 7th byte must start with 7
         uuid.bytes[6] &= 0x0f;
@@ -198,7 +186,7 @@ pub const Uuid = extern struct {
     /// - 16 raw bytes (infallible if this is the case)
     /// - 32 hex digits with no separators
     /// - 36 characters of 32 hex digits plus 4 separators at indices 8, 13, 18, and 23
-    pub fn from(str: []const u8) ParseError!Uuid {
+    pub fn parse(str: []const u8) ParseError!Uuid {
         return switch (str.len) {
             16 => raw(str[0..16]),
             32 => hex_digits_no_separators: {
@@ -271,8 +259,8 @@ pub const Uuid = extern struct {
     }
 
     test lessThan {
-        const a: Uuid = try .from("019b3d7e-cfd2-7eef-ee0d-aa4f305fcf22");
-        const b: Uuid = try .from("019b3d7e-cfe2-7b6f-ff94-876ee3312800");
+        const a: Uuid = try .parse("019b3d7e-cfd2-7eef-ee0d-aa4f305fcf22");
+        const b: Uuid = try .parse("019b3d7e-cfe2-7b6f-ff94-876ee3312800");
         try testing.expect(a.lessThan(b));
     }
     test v4 {
@@ -304,7 +292,7 @@ pub const Uuid = extern struct {
             try testing.io.sleep(.fromMilliseconds(2), .awake);
         }
     }
-    test from {
+    test parse {
         const uuid: Uuid = .v4(testing.io);
         var buf: [36]u8 = undefined;
         var writer: Io.Writer = .fixed(&buf);
@@ -314,7 +302,7 @@ pub const Uuid = extern struct {
             try writer.print("{f}", .{uuid});
 
             const uuid_str: []const u8 = writer.buffered();
-            const parsed: Uuid = try .from(uuid_str);
+            const parsed: Uuid = try .parse(uuid_str);
             try testing.expect(uuid.eql(parsed));
         }
         // no dashes
@@ -323,13 +311,13 @@ pub const Uuid = extern struct {
             try writer.print("{f}", .{uuid.fmt(.{ .seperator = .none })});
 
             const uuid_str: []const u8 = writer.buffered();
-            const parsed: Uuid = try .from(uuid_str);
+            const parsed: Uuid = try .parse(uuid_str);
             try testing.expect(uuid.eql(parsed));
         }
         // raw
         {
             const raw_bytes: [16]u8 = @splat('a');
-            const parsed: Uuid = try .from(&raw_bytes);
+            const parsed: Uuid = try .parse(&raw_bytes);
             for (&parsed.bytes) |b| {
                 try testing.expect(b == 'a');
             }
@@ -347,7 +335,7 @@ pub const Uuid = extern struct {
         try stream.writer.print("{f}", .{uuid});
 
         const uuid_str: []const u8 = stream.written();
-        const parsed: Uuid = try .from(uuid_str);
+        const parsed: Uuid = try .parse(uuid_str);
         try testing.expect(uuid.eql(parsed));
     }
     test "alignment" {

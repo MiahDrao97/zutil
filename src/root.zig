@@ -22,6 +22,10 @@ pub const MemCache = mem_cache.Default;
 pub const MemCacheAligned = mem_cache.Aligned;
 /// Universallty unique identifer
 pub const Uuid = @import("uuid.zig").Uuid;
+/// Region allocator for dividing a buffer into X regions that can chain together
+pub const region_allocator = @import("region_allocator.zig");
+/// Benchmarking
+pub const benchmark = @import("benchmark.zig");
 
 /// A managed value is useful when memory won't be or can't be freed after doing the work to create said value.
 /// However, when this managed value is freed, all memory allocated when it was created will also be freed.
@@ -93,13 +97,43 @@ pub fn Managed(comptime T: type) type {
     };
 }
 
+/// Single-threaded or thread-safe.
+/// This is used for configuration across a few types in this codebase.
+pub const Concurrency = enum {
+    single_threaded,
+    thread_safe,
+};
+
+/// A true spin-lock with `std.atomic.Mutex` when `.thread_safe` or simply `void` when `single_threaded`.
+/// This greatly simplifies code that requires differnt locking behavior based on its configured `Concurrency`.
+pub const SpinLock = union(Concurrency) {
+    /// Basically a no-op lock
+    single_threaded,
+    /// True spin lock
+    thread_safe: std.atomic.Mutex,
+
+    pub fn tryLock(self: *SpinLock) bool {
+        return switch (self.*) {
+            .single_threaded => true,
+            .thread_safe => |*mutex| mutex.tryLock(),
+        };
+    }
+
+    pub fn unlock(self: *SpinLock) void {
+        switch (self.*) {
+            .single_threaded => {},
+            .thread_safe => |*mutex| mutex.unlock(),
+        }
+    }
+};
+
 /// Intern segments of `[]const u8` for better memory storage.
 /// Note that this structure is expected only to grow.
 pub const InternedByteArray = InternedByteArrayAligned(.@"1");
 
 /// Align the bytes, if desired.
 /// Each segment will be aligned, according to whichever alignment you specify.
-pub fn InternedByteArrayAligned(comptime alignment: std.mem.Alignment) type {
+pub fn InternedByteArrayAligned(comptime alignment: Alignment) type {
     return struct {
         inner: ArrayListAligned(u8, alignment),
         segment_count: u32,
@@ -228,6 +262,8 @@ comptime {
     _ = Managed(void);
     _ = MemCache;
     _ = InternedByteArray;
+    _ = region_allocator;
+    _ = benchmark;
 }
 
 const std = @import("std");
@@ -235,5 +271,9 @@ const testing = std.testing;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const ArenaAllocator = std.heap.ArenaAllocator;
+const FixedBufferAllocator = std.heap.FixedBufferAllocator;
 const ArrayList = std.ArrayList;
 const ArrayListAligned = std.array_list.Aligned;
+const Alignment = mem.Alignment;
+const SinglyLinkedList = std.SinglyLinkedList;
+const Atomic = std.atomic.Value;

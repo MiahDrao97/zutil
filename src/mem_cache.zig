@@ -366,7 +366,7 @@ pub fn Aligned(comptime max_alignment: Alignment, comptime max_entries: ?usize) 
         }
 
         inline fn checkTypeCompatibility(comptime T: type) void {
-            if (comptime max_alignment.compare(.lt, .of(T))) {
+            if (comptime Alignment.of(T).compare(.gt, max_alignment)) {
                 @compileError(fmt.comptimePrint("Max alignment is {d}, but alignment of entry was {d} ({s}).", .{
                     max_alignment.toByteUnits(),
                     @alignOf(T),
@@ -1398,7 +1398,7 @@ pub fn Aligned(comptime max_alignment: Alignment, comptime max_entries: ?usize) 
                     const timestamp: Io.Timestamp = .now(this.io, .real);
                     const row: DatabaseRow = .{
                         .id = this.id,
-                        .name = try fmt.allocPrint(this.gpa, "NameColumn_{d}", .{this.id}),
+                        .name = try this.gpa.print("NameColumn_{d}", .{this.id}),
                         .timestamp = timestamp.toMilliseconds(),
                     };
                     errdefer this.gpa.free(row.name);
@@ -1541,10 +1541,10 @@ pub fn Aligned(comptime max_alignment: Alignment, comptime max_entries: ?usize) 
 /// Error that can be returned writing an entry (assuming that we're under max entries or we simply fetch the value without caching)
 pub const GetOrPutError = Io.Cancelable || Allocator.Error;
 
-/// Possible errors returned when adding a new entry
+/// Possible errors when adding a new entry
 pub const OverwriteEntryError = error{ReachedMaxEntries} || GetOrPutError;
 
-/// Possible errors erturn when writing or overwriting an entry
+/// Possible errors when writing or overwriting an entry
 pub const NewEntryError = error{CacheClobber} || OverwriteEntryError;
 
 /// Possible errors while attempting to open a reader to an entry
