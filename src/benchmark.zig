@@ -1,4 +1,6 @@
-//! Benchmarking module - very primitive
+//! Benchmarking module - very primitive.
+//! Not documented because I don't really consider this done, but I wanted to at least get some of this written.
+//! The `Meter(T)` is the most useful type in this namespace that I would imagine using for general telemetry, not just benchmarking.
 
 /// Runs a benchmark
 pub const Runner = struct {

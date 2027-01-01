@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
         other.alias('o'),
     };
     var buf: [FlagSet.bytesForCapacity(all_flags.len)]u8 = undefined;
-    const set: FlagSet = .initBounded(all_flags.len, all_flags, &buf);
+    const set: FlagSet = .initBounded(all_flags.len, &all_flags, &buf);
 
     _ = arg_iter.next(); // skip first arg (that's the .exe)
     while (arg_iter.next()) |n| {

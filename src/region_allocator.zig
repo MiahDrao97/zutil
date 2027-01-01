@@ -4,7 +4,7 @@
 //! When a region is reclaimed, the whole chain is added back to the free list.
 //! All memory used is pre-allocated. No new memory will be created while a `RegionAllocator` is in use.
 //! This allocator implementation performs faster than `ArenaAllocator` in release modes when there are lots of smaller allocations over the course of several operations
-//! (specifically in release modes but is slower in debug builds).
+//! (specifically in safe/fast release modes but is slower in debug and (sometimes) release small).
 //! Alternatively, with this allocator, you can use pointer compression with handles instead of the `Allocator` implementation,
 //! which provides a 4-byte handle and avoids virtual function calls entirely.
 
@@ -372,7 +372,11 @@ pub fn Region(alignment: Alignment) type {
                 (@intFromPtr(slice.ptr) + slice.len) <= (@intFromPtr(container.ptr) + container.len);
         }
 
-        fn isLastAllocation(self: *RegionSelf, buf: []const u8, safety: union(root.Concurrency) { single_threaded, thread_safe: *u32 }) bool {
+        fn isLastAllocation(
+            self: *RegionSelf,
+            buf: []const u8,
+            safety: union(root.Concurrency) { single_threaded, thread_safe: *u32 },
+        ) bool {
             const current_idx: u32 = switch (safety) {
                 .single_threaded => self.idx,
                 .thread_safe => |out_current_idx| atomic: {
